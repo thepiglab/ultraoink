@@ -118,6 +118,7 @@ def test_fetal_2d_lv_loss_and_grad():
         head_dim=16,
         use_mirror_fusion=False,
         use_deep_supervision=False,
+        fast_level0=True,
     )
     model = UltraOink3D(cfg)
     vol = torch.zeros(B, 1, D, D, D)

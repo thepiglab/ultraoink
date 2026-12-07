@@ -44,6 +44,7 @@ class UltraOinkConfig:
     use_deep_supervision: bool = False
     use_large_kernel: bool = False
     use_fourier_pos: bool = False
+    fast_level0: bool = False
     dropout: float = 0.0
 
     @property
@@ -92,17 +93,28 @@ class ResBlock3d(nn.Module):
         cond_dim: int,
         res_scale: float = 1.0,
         large_kernel: bool = False,
+        depthwise_sep: bool = False,
     ) -> None:
         super().__init__()
         self.norm1 = RMSNorm3d(in_ch)
-        self.conv1 = nn.Conv3d(in_ch, out_ch, kernel_size=3, padding=1, bias=False)
+        if depthwise_sep:
+            self.conv1 = nn.Sequential(
+                nn.Conv3d(in_ch, in_ch, kernel_size=3, padding=1, groups=in_ch, bias=False),
+                nn.Conv3d(in_ch, out_ch, kernel_size=1, bias=False),
+            )
+            self.conv2 = nn.Sequential(
+                nn.Conv3d(out_ch, out_ch, kernel_size=3, padding=1, groups=out_ch, bias=False),
+                nn.Conv3d(out_ch, out_ch, kernel_size=1, bias=False),
+            )
+        else:
+            self.conv1 = nn.Conv3d(in_ch, out_ch, kernel_size=3, padding=1, bias=False)
+            self.conv2 = nn.Conv3d(out_ch, out_ch, kernel_size=3, padding=1, bias=False)
         self.dw5 = (
             nn.Conv3d(out_ch, out_ch, kernel_size=5, padding=2, groups=out_ch, bias=False)
             if large_kernel
             else None
         )
         self.norm2 = RMSNorm3d(out_ch)
-        self.conv2 = nn.Conv3d(out_ch, out_ch, kernel_size=3, padding=1, bias=False)
         self.se = SqueezeExcite3d(out_ch)
         self.film = nn.Linear(cond_dim, out_ch * 2)
         self.skip = nn.Conv3d(in_ch, out_ch, kernel_size=1, bias=False) if in_ch != out_ch else nn.Identity()
@@ -195,9 +207,10 @@ class UltraOink3D(nn.Module):
         total_blocks = sum(cfg.blocks_per_stage) * 2 + cfg.bottleneck_layers
         rscale = 1.0 / math.sqrt(max(2.0, float(total_blocks)))
 
-        # Encoder stages
+        # Encoder stages (optional depthwise-separable Level-0 cuts full-res 3D MACs ~7x for fast CPU-WASM!)
         lk = cfg.use_large_kernel
-        self.enc0 = nn.ModuleList([ResBlock3d(c0, c0, cond_dim, rscale, large_kernel=lk) for _ in range(b0)])
+        dws0 = cfg.fast_level0
+        self.enc0 = nn.ModuleList([ResBlock3d(c0, c0, cond_dim, rscale, large_kernel=lk, depthwise_sep=dws0) for _ in range(b0)])
         self.down1 = nn.Conv3d(c0, c1, kernel_size=2, stride=2, bias=False)
         self.enc1 = nn.ModuleList([ResBlock3d(c1, c1, cond_dim, rscale, large_kernel=lk) for _ in range(b1)])
         self.down2 = nn.Conv3d(c1, c2, kernel_size=2, stride=2, bias=False)
@@ -228,7 +241,7 @@ class UltraOink3D(nn.Module):
         self.dec1 = nn.ModuleList([ResBlock3d(c1, c1, cond_dim, rscale, large_kernel=lk) for _ in range(b1)])
 
         self.up0 = nn.Conv3d(c1 + c0, c0, kernel_size=1, bias=False)
-        self.dec0 = nn.ModuleList([ResBlock3d(c0, c0, cond_dim, rscale, large_kernel=lk) for _ in range(b0)])
+        self.dec0 = nn.ModuleList([ResBlock3d(c0, c0, cond_dim, rscale, large_kernel=lk, depthwise_sep=dws0) for _ in range(b0)])
 
         self.out_norm = RMSNorm3d(c0)
         self.head_full = nn.Conv3d(c0, cfg.num_vent_classes, kernel_size=1)
