@@ -15,9 +15,13 @@ target/
 crates/*/target/
 Cargo.lock
 
-# Local / site-specific cluster ops (NEVER committed to public git history)
+# Local / site-specific cluster ops & private notes (NEVER committed to public git history)
 /local/
 /ops_local/
+/space/
+/.claude/
+experiments.md
+ideas.md
 .env
 .env.*
 

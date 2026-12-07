@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+#SBATCH --job-name=ultraoink-eval
+#SBATCH --account=<YOUR_ACCOUNT>
+#SBATCH --partition=<YOUR_CPU_OR_GPU_PARTITION>
+#SBATCH --cpus-per-task=<NUM_CPUS>
+#SBATCH --mem=<MEM_GB>G
+#SBATCH --time=<HH:MM:SS>
+#SBATCH --output=<LOG_DIR>/%x-%j.out
+
+set -euo pipefail
+ulimit -c 0
+
+# --- Configure paths for your environment ---
+REPO_DIR="${REPO_DIR:-$(pwd)}"
+DATA_DIR="${DATA_DIR:?Set DATA_DIR to your prepared UltraOink data root}"
+RUNS_DIR="${RUNS_DIR:?Set RUNS_DIR to the parent directory of trained runs}"
+OUT_JSON="${OUT_JSON:?Set OUT_JSON to output evaluation JSON path}"
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+
+export PYTHONPATH="${REPO_DIR}/src:${PYTHONPATH:-}"
+export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}"
+
+cd "${REPO_DIR}"
+
+"${PYTHON_BIN}" scripts/eval_zero_shot.py \
+  --runs-dir "${RUNS_DIR}" \
+  --glob "${RUN_GLOB:-ultraoink_*}" \
+  --real-us-dir "${DATA_DIR}/resect_96" \
+  --real-us-manifest "${DATA_DIR}/resect_96/manifest_resect_96.json" \
+  --split "${SPLIT:-val}" \
+  --ckpt-name "${CKPT_NAME:-best.pt}" \
+  --out "${OUT_JSON}"

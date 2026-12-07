@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+#SBATCH --job-name=ultraoink-distill
+#SBATCH --account=<YOUR_ACCOUNT>
+#SBATCH --partition=<YOUR_GPU_PARTITION>
+#SBATCH --gres=gpu:<GPU_SPEC>
+#SBATCH --cpus-per-task=<NUM_CPUS>
+#SBATCH --mem=<MEM_GB>G
+#SBATCH --time=<HH:MM:SS>
+#SBATCH --output=<LOG_DIR>/%x-%j.out
+
+set -euo pipefail
+ulimit -c 0
+
+# --- Configure paths for your environment ---
+REPO_DIR="${REPO_DIR:-$(pwd)}"
+DATA_DIR="${DATA_DIR:?Set DATA_DIR to your prepared UltraOink data root}"
+TEACHER_CKPT="${TEACHER_CKPT:?Set TEACHER_CKPT to the trained teacher best.pt}"
+OUT_DIR="${OUT_DIR:?Set OUT_DIR to your student output directory}"
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+STUDENT_GRID="${STUDENT_GRID:-64}"
+
+export PYTHONPATH="${REPO_DIR}/src:${PYTHONPATH:-}"
+export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}"
+
+cd "${REPO_DIR}"
+
+"${PYTHON_BIN}" scripts/distill_to_wasm.py \
+  --run-name "${RUN_NAME:-ultraoink_wasm_4m}" \
+  --teacher-ckpt "${TEACHER_CKPT}" \
+  --teacher-grid "${TEACHER_GRID:-96}" \
+  --student-grid "${STUDENT_GRID}" \
+  --store-dir "${DATA_DIR}/mri_store_96" \
+  --manifest "${DATA_DIR}/mri_store_96/manifest.json" \
+  --val-store-dir "${DATA_DIR}/mri_store_${STUDENT_GRID}" \
+  --val-manifest "${DATA_DIR}/mri_store_${STUDENT_GRID}/manifest.json" \
+  --out-dir "${OUT_DIR}" \
+  --width-mult "${WIDTH_MULT:-0.75}" \
+  --fast-level0 \
+  --coord-free-local \
+  --clinical-low-cnr \
+  --real-aligned-only \
+  --w-vis-seg 2.0 \
+  --w-full-seg 0.60 \
+  --deep-supervision \
+  --fourier-pos \
+  --steps "${STEPS:-10000}" \
+  --batch-size "${BATCH_SIZE:-8}" \
+  --lr 3e-3
+
+"${PYTHON_BIN}" scripts/export_browser.py \
+  --ckpt "${OUT_DIR}/best.pt" \
+  --out-dir "${OUT_DIR}/browser_export" \
+  --grid-size "${STUDENT_GRID}" \
+  --skip-fp16

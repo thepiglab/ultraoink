@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+#SBATCH --job-name=ultraoink-train
+#SBATCH --account=<YOUR_ACCOUNT>
+#SBATCH --partition=<YOUR_GPU_PARTITION>
+#SBATCH --gres=gpu:<GPU_SPEC>
+#SBATCH --cpus-per-task=<NUM_CPUS>
+#SBATCH --mem=<MEM_GB>G
+#SBATCH --time=<HH:MM:SS>
+#SBATCH --output=<LOG_DIR>/%x-%j.out
+
+set -euo pipefail
+ulimit -c 0
+
+# --- Configure paths for your environment ---
+REPO_DIR="${REPO_DIR:-$(pwd)}"
+DATA_DIR="${DATA_DIR:?Set DATA_DIR to your prepared UltraOink data root}"
+OUT_DIR="${OUT_DIR:?Set OUT_DIR to your output run directory}"
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+
+export PYTHONPATH="${REPO_DIR}/src:${PYTHONPATH:-}"
+export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}"
+
+cd "${REPO_DIR}"
+
+"${PYTHON_BIN}" scripts/train.py \
+  --run-name "${RUN_NAME:-ultraoink_v07_jepa}" \
+  --store-dir "${DATA_DIR}/mri_store_96" \
+  --manifest "${DATA_DIR}/mri_store_96/manifest.json" \
+  --out-dir "${OUT_DIR}" \
+  --optimizer cautious_muon \
+  --width-mult "${WIDTH_MULT:-1.5}" \
+  --bottleneck-layers "${BOTTLENECK_LAYERS:-6}" \
+  --batch-size "${BATCH_SIZE:-4}" \
+  --steps "${STEPS:-10000}" \
+  --lr 3e-3 \
+  --deep-supervision \
+  --fourier-pos \
+  --coord-free-local \
+  --clinical-low-cnr \
+  --wide-zoom \
+  --w-vis-seg 2.0 \
+  --w-full-seg 0.60 \
+  --v3-boost 1.4 \
+  --real-aligned-only \
+  --real-heavy-aug \
+  --real-distill \
+  --real-train-prob 0.22 \
+  --real-prob-end 0.14 \
+  --real-us-dir "${DATA_DIR}/remind_qc_96" \
+  --real-us-manifest "${DATA_DIR}/remind_qc_96/manifest_remind2reg_96.json" \
+  --ct-store-dir "${DATA_DIR}/ct_store_96" \
+  --ct-manifest "${DATA_DIR}/ct_store_96/manifest_ct_96.json" \
+  --ct-prob 0.20 \
+  --fetal-2d-dir "${DATA_DIR}/fetal_2d" \
+  --fetal-2d-manifest "${DATA_DIR}/fetal_2d/manifest_fetal_2d.json" \
+  --fetal-2d-prob 0.10

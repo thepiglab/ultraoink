@@ -225,8 +225,8 @@ def main() -> None:
     # 4. Real 2D Fetal Trans-Ventricular US locked_test (CC BY 4.0, Zenodo 8265464)
     fet_recs = load_split_manifest(args.fetal_2d_manifest, split="locked_test", allow_locked_test=True)
     for r, tag in zip(
-        _pick_by_ids(fet_recs, ["Patient00811", "Patient00826", "Patient00742"]),
-        ["Small/normal fetal LV (6.5 mm²)", "Moderate fetal LV (51.7 mm²)", "Enlarged fetal LV (191.6 mm²)"],
+        _pick_by_ids(fet_recs, ["Patient00811", "Patient00826", "Patient01742"]),
+        ["Small/normal fetal LV (6.5 mm²)", "Moderate fetal LV (51.7 mm²)", "Enlarged fetal LV (82.9 mm²)"],
     ):
         z = np.load(Path(args.fetal_2d_dir) / r["npz_rel"])
         sid = r["sample_id"]

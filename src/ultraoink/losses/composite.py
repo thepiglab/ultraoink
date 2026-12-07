@@ -23,6 +23,70 @@ VENT_DICE_WEIGHTS = (1.0, 1.0, 2.5, 2.4)  # classes 1..4: LV-L, LV-R, V3, V4
 VOL_NLL_WEIGHTS = (1.0, 1.0, 2.0, 1.6, 1.6)  # LV-L, LV-R, V3, V4, Total
 
 
+def sigreg_epps_pulley_loss(
+    x: torch.Tensor,
+    sketch_dim: int = 64,
+    n_knots: int = 17,
+    max_samples: int = 2048,
+) -> torch.Tensor:
+    """LeJEPA SIGReg (Sketched Isotropic Gaussian Regularization via Epps-Pulley CF test).
+
+    Balestriero & LeCun ("LeJEPA: Provable and Scalable Self-Supervised Learning Without
+    the Heuristics"): projects embeddings `x` [N, C] onto `sketch_dim` random 1D unit slices
+    and matches their Empirical Characteristic Function to N(0, 1) (`exp(-0.5 * t^2)`),
+    provably eliminating JEPA representation collapse in O(N) time with real-valued trig ops
+    (safe under bf16 autocast and torch.compile).
+    """
+    xf = x.float()
+    if xf.ndim > 2:
+        # [B, C, ...] -> [N, C]
+        xf = xf.permute(0, *range(2, xf.ndim), 1).reshape(-1, xf.shape[1])
+    N, C = xf.shape
+    if N < 8:
+        return xf.new_zeros(())
+    if N > max_samples:
+        idx = torch.randperm(N, device=xf.device)[:max_samples]
+        xf = xf[idx]
+        N = max_samples
+
+    # Random unit projection slices A: [C, M]
+    A = torch.randn(C, sketch_dim, device=xf.device, dtype=torch.float32)
+    A = A / A.norm(p=2, dim=0, keepdim=True).clamp(min=1e-6)
+    proj = xf @ A  # [N, M]
+
+    # Symmetric quadrature knots t in [-5, 5] and standard-normal CF exp(-0.5 * t^2)
+    t = torch.linspace(-5.0, 5.0, n_knots, device=xf.device, dtype=torch.float32)
+    exp_f = torch.exp(-0.5 * (t ** 2))  # [T]
+    args = proj.unsqueeze(-1) * t.view(1, 1, -1)  # [N, M, T]
+    ecf_re = torch.cos(args).mean(dim=0)  # [M, T]
+    ecf_im = torch.sin(args).mean(dim=0)  # [M, T]
+
+    diff_sq = (ecf_re - exp_f.unsqueeze(0)).pow(2) + ecf_im.pow(2)
+    weighted = diff_sq * exp_f.unsqueeze(0)  # [M, T]
+    return torch.trapz(weighted, t, dim=-1).mean()
+
+
+def vicreg_vc_loss(x: torch.Tensor, gamma: float = 1.0, max_samples: int = 2048) -> torch.Tensor:
+    """VICReg Variance + Off-Diagonal Covariance regularization (VCReg) on [N, C] embeddings."""
+    xf = x.float()
+    if xf.ndim > 2:
+        xf = xf.permute(0, *range(2, xf.ndim), 1).reshape(-1, xf.shape[1])
+    N, C = xf.shape
+    if N < 8:
+        return xf.new_zeros(())
+    if N > max_samples:
+        idx = torch.randperm(N, device=xf.device)[:max_samples]
+        xf = xf[idx]
+        N = max_samples
+    xc = xf - xf.mean(dim=0, keepdim=True)
+    std = torch.sqrt(xc.var(dim=0, unbiased=False) + 1e-4)
+    l_var = F.relu(gamma - std).mean()
+    cov = (xc.T @ xc) / float(max(N - 1, 1))
+    off_diag = cov - torch.diag(torch.diag(cov))
+    l_cov = off_diag.pow(2).sum() / float(C)
+    return l_var + 0.04 * l_cov
+
+
 def weighted_multiclass_dice_loss(
     logits: torch.Tensor,
     target: torch.Tensor,
@@ -176,11 +240,10 @@ def compute_ultraoink_loss(
         # Weight visible tokens strongly (pixel grounding) + masked out-of-FOV tokens (anatomical completion)
         w_tok = 0.6 + 1.4 * fov_bot
         loss_jepa = (per_tok * w_tok).sum() / w_tok.sum().clamp(min=1.0)
-        # Mild VICReg spatial variance preservation across tokens so latents never collapse to constant mean
-        tok_flat = f_stu.flatten(2)  # [B, C, N]
-        tok_std = torch.sqrt(tok_flat.var(dim=2, unbiased=False) + 1e-4)
-        loss_var = F.relu(0.5 - tok_std).mean()
-        loss_distill = loss_jepa + 0.15 * loss_var
+        # LeJEPA SIGReg (Epps-Pulley isotropic Gaussian regularization) + SegReg-style latent shaping:
+        # provably prevents representation collapse without brittle heuristics!
+        loss_sigreg = sigreg_epps_pulley_loss(out["brainid_feat"], sketch_dim=64)
+        loss_distill = loss_jepa + 0.12 * loss_sigreg
 
     total = (
         w_full_seg * loss_full
@@ -291,15 +354,17 @@ def compute_us_jepa_loss(
     kl_map = (t_prob * (torch.log(t_prob.clamp(min=1e-6)) - s_logp)).sum(dim=1, keepdim=True) * (temp * temp)
     l_cons = (kl_map * shared).sum() / shared.sum().clamp(min=1.0)
 
-    # Volume stability between clean real US and masked/perturbed real US
+    # Volume stability between clean real US and masked/perturbed real US + LeJEPA SIGReg on student latents!
     l_vol = F.smooth_l1_loss(
         out_student["log_vol_mean"].float(), out_teacher["log_vol_mean"].detach().float(), beta=0.15
     )
+    l_sigreg = sigreg_epps_pulley_loss(out_student["brainid_feat"], sketch_dim=64)
 
-    total = l_jepa + 0.35 * l_cons + 0.20 * l_vol
+    total = l_jepa + 0.35 * l_cons + 0.20 * l_vol + 0.10 * l_sigreg
     return total, {
         "loss": float(total.detach().item()),
         "l_jepa": float(l_jepa.detach().item()),
         "l_cons": float(l_cons.detach().item()),
         "l_vol": float(l_vol.detach().item()),
+        "l_sigreg": float(l_sigreg.detach().item()),
     }
