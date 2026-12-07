@@ -121,6 +121,7 @@ def simulate_ultrasound_batch(
     n_el: int = 64,
     n_az: int = 64,
     p_sparse_sweep: float = 0.25,
+    p_single_plane: float = 0.0,
     p_craniotomy_window: float = 0.40,
 ) -> dict[str, torch.Tensor]:
     """Render physically calibrated 3D B-mode ultrasound volumes from canonical 3D brain MRIs.
@@ -395,10 +396,26 @@ def simulate_ultrasound_batch(
 
     # Optional sparse 2D freehand sweep / multi-slice dropout in elevation axis
     sparse_polar = torch.ones_like(bmode_polar)
+    if p_single_plane > 0.0:
+        do_plane = torch.rand(B, device=device) < p_single_plane
+        if do_plane.any():
+            for b in torch.where(do_plane)[0].tolist():
+                # 1 to 3 clinical 2D planes (mimicking fetal trans-ventricular / neonatal coronal / POCUS 2D slices!)
+                n_planes = int(torch.randint(1, 4, (1,)).item())
+                smask = torch.zeros(n_el, device=device)
+                for _ in range(n_planes):
+                    ci = int(torch.randint(n_el // 4, 3 * n_el // 4, (1,)).item())
+                    smask[max(0, ci - 1) : min(n_el, ci + 2)] = 1.0
+                smask = smask.view(1, 1, n_el, 1)
+                bmode_polar[b] = bmode_polar[b] * smask
+                vis_polar[b] = vis_polar[b] * smask
+                sparse_polar[b] = sparse_polar[b] * smask
     if p_sparse_sweep > 0.0:
         do_sparse = torch.rand(B, device=device) < p_sparse_sweep
         if do_sparse.any():
             for b in torch.where(do_sparse)[0].tolist():
+                if sparse_polar[b].mean().item() < 0.5:
+                    continue
                 n_keep = int(torch.randint(5, 18, (1,)).item())
                 keep_idx = torch.linspace(2, n_el - 3, n_keep, device=device).long()
                 smask = torch.zeros(n_el, device=device)

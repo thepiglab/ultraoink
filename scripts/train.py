@@ -414,6 +414,7 @@ def main() -> None:
     ap.add_argument("--p-cavity", type=float, default=0.25)
     ap.add_argument("--p-local-crop", type=float, default=0.0)
     ap.add_argument("--p-sparse-sweep", type=float, default=0.25)
+    ap.add_argument("--p-single-plane", type=float, default=0.0, help="Prob of 1-3 clinical 2D planes embedded in 3D")
     ap.add_argument("--max-rot-deg", type=float, default=24.0)
     ap.add_argument("--max-shift-frac", type=float, default=0.14)
     ap.add_argument("--real-train-prob", type=float, default=0.0, help="Prob of mixing real paired US `train` split only (0=pure Sim2Real)")
@@ -624,6 +625,7 @@ def main() -> None:
                         aug["acoustic_seg"],
                         aug["voxel_mm"],
                         p_sparse_sweep=args.p_sparse_sweep,
+                        p_single_plane=args.p_single_plane,
                     )
                     # Optional local probe-centered FOV cropping (note: disable spatial KD on cropped samples!)
                     if args.p_local_crop > 0.0 and float(torch.rand(1).item()) < args.p_local_crop:
