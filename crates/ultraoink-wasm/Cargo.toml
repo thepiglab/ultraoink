@@ -1,0 +1,22 @@
+[package]
+name = "ultraoink-wasm"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust WebAssembly client-side NIfTI/NRRD/2D-US preprocessing, canonical resampling, ventricle morphometry, and RGBA slice rendering for UltraOink3D"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+serde-wasm-bindgen = "0.6"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
