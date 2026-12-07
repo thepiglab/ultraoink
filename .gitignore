@@ -1,0 +1,51 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+
+# Rust build outputs
+target/
+crates/*/target/
+Cargo.lock
+
+# Local / site-specific cluster ops (NEVER committed to public git history)
+/local/
+/ops_local/
+.env
+.env.*
+
+# Data, models, checkpoints, logs, and medical images (NEVER committed)
+/data/
+/runs/
+/logs/
+/cache/
+/tmp/
+*.nii
+*.nii.gz
+*.nrrd
+*.mha
+*.mhd
+*.dcm
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.bin
+*.npz
+*.npy
+*.h5
+*.hdf5
+*.zip
+*.tar
+*.tar.gz
+*.7z
+*.out
+*.err
+.DS_Store

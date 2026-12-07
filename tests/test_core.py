@@ -1,0 +1,89 @@
+"""Unit tests for zero-leakage splits, acoustic labels, physics simulator, Muon+muP, and UltraOink3D."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+import torch
+
+from ultraoink.data.labels import build_acoustic_and_target_maps, compute_exact_volumes_ml
+from ultraoink.data.pathology import apply_procedural_pathology_batch
+from ultraoink.data.splits import audit_splits, build_zero_leakage_splits
+from ultraoink.losses.composite import compute_ultraoink_loss
+from ultraoink.models.ultraoink3d import UltraOink3D, UltraOinkConfig
+from ultraoink.optim.muon import build_mup_optimizers
+from ultraoink.simulator.physics import simulate_ultrasound_batch
+
+
+def test_zero_leakage_splits_merges_duplicate_hashes_and_patients():
+    recs = []
+    for i in range(40):
+        recs.append(
+            {
+                "cohort": "ixi",
+                "patient_id": f"IXI{i:03d}",
+                "anatomy_hash": f"{i:016x}",
+                "total_vent_ml": 10.0 + i * 2.0,
+            }
+        )
+    # Duplicate patient in another session
+    recs.append({"cohort": "ixi", "patient_id": "IXI005", "anatomy_hash": "00000000000000ff", "total_vent_ml": 20.0})
+    # Cross-cohort duplicate anatomy hash
+    recs.append({"cohort": "nki", "patient_id": "A999", "anatomy_hash": f"{10:016x}", "total_vent_ml": 30.0})
+
+    manifest = build_zero_leakage_splits(recs, val_frac=0.15, test_frac=0.15, seed=123)
+    assert manifest["audit"]["passed"] is True
+    assert manifest["duplicate_hash_merges"] == 1
+    assert all(v == 0 for v in manifest["audit"]["patient_overlaps"].values())
+    assert all(v == 0 for v in manifest["audit"]["hash_overlaps"].values())
+
+    # Verify audit catches deliberate leakage
+    corrupted = [dict(r) for r in manifest["records"]]
+    corrupted[0]["split"] = "train"
+    corrupted.append({**corrupted[0], "split": "locked_test"})
+    with pytest.raises(AssertionError):
+        audit_splits(corrupted)
+
+
+def test_physics_simulator_and_model_step_cpu():
+    D = 32
+    fs = np.zeros((D, D, D), dtype=np.int32)
+    fs[4:28, 4:28, 4:28] = 2  # Left WM
+    fs[16:28, 4:28, 4:28] = 41  # Right WM
+    fs[10:15, 12:20, 14:20] = 4  # LV-L
+    fs[17:22, 12:20, 14:20] = 43  # LV-R
+    fs[15:17, 14:18, 12:16] = 14  # V3
+    fs[15:17, 10:12, 8:11] = 15  # V4
+    fs[13:15, 13:18, 12:16] = 10  # Thal L
+    fs[17:19, 13:18, 12:16] = 49  # Thal R
+    fs[12:20, 8:14, 6:12] = 16  # Brainstem
+
+    maps = build_acoustic_and_target_maps(fs)
+    vols = compute_exact_volumes_ml(maps["vent_seg"], voxel_mm=4.0)
+    assert vols[2] > 0.0 and vols[4] > vols[2]
+    assert np.any(maps["acoustic_seg"] == 11)  # skull shell built
+    assert np.any(maps["anchor_masks"][2] > 0)  # falx built
+
+    B = 2
+    mri = torch.from_numpy((fs > 0).astype(np.float32) * 0.6).view(1, 1, D, D, D).expand(B, -1, -1, -1, -1).clone()
+    ac = torch.from_numpy(maps["acoustic_seg"].astype(np.int64)).unsqueeze(0).expand(B, -1, -1, -1).clone()
+    vt = torch.from_numpy(maps["vent_seg"].astype(np.int64)).unsqueeze(0).expand(B, -1, -1, -1).clone()
+    an = torch.from_numpy(maps["anchor_masks"].astype(np.float32)).unsqueeze(0).expand(B, -1, -1, -1, -1).clone()
+    vox = torch.full((B,), 4.0)
+
+    aug = apply_procedural_pathology_batch(mri, ac, vt, an, vox)
+    sim = simulate_ultrasound_batch(aug["mri"], aug["acoustic_seg"], aug["voxel_mm"], n_r=32, n_el=24, n_az=24)
+    assert sim["us_vol"].shape == (B, 1, D, D, D)
+    assert torch.isfinite(sim["us_vol"]).all()
+    assert sim["fov_mask"].max() > 0.5
+
+    cfg = UltraOinkConfig(base_channels=(8, 16, 32, 32), width_mult=1.0, blocks_per_stage=(1, 1, 1, 1), bottleneck_layers=1, head_dim=16)
+    model = UltraOink3D(cfg)
+    opts = build_mup_optimizers(model, lr=1e-3, optimizer_type="muon", width_mult=1.0)
+    out = model(sim["us_vol"], sim["fov_mask"], aug["voxel_mm"], torch.ones(B, dtype=torch.long))
+    loss, stats = compute_ultraoink_loss(out, aug["vent_seg"], sim["fov_mask"], aug["volumes_ml"], aug["v3_width_mm"], anchors=aug["anchors"])
+    assert torch.isfinite(loss)
+    loss.backward()
+    for o in opts:
+        o.step()
+    assert stats["loss"] > 0.0
