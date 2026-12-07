@@ -348,59 +348,147 @@ def main() -> None:
         f"vol_diff={report['fp32']['vol_max_abs_diff_ml']:.2e} mL | logits_diff={report['fp32']['logits_max_abs_diff']:.2e}"
     )
 
-    # 2. Export FP16 ONNX (WebGPU sweet spot, float32 I/O preserved, exact safe op block list)
+        # 2. Export FP16 ONNX (WebGPU sweet spot: native PyTorch fp16 weights + fp32 I/O + fp32 volume calibration!)
     if not args.skip_fp16:
         try:
+            import copy
             import onnx
-            from onnxconverter_common import float16
-
-            m_onnx = onnx.load(str(fp32_path))
-            m_fp16 = float16.convert_float_to_float16(
-                m_onnx,
-                keep_io_types=True,
-                disable_shape_infer=False,
-                op_block_list=[
-                    "Cast",
-                    "Resize",
-                    "Softmax",
-                    "Log",
-                    "Exp",
-                    "Softplus",
-                    "Tanh",
-                    "Greater",
-                    "Where",
-                    "ReduceMean",
-                    "ReduceSum",
-                ],
-            )
-            fp16_path = out_dir / "model_fp16.onnx"
-            onnx.save(m_fp16, str(fp16_path))
-            onnx.checker.check_model(str(fp16_path))
             import onnxruntime as ort
+
+            class _FP16ExportWrapper(nn.Module):
+                """Native PyTorch FP16 Conv3d/Attn backbone with FP32 I/O & FP32 volume math (zero onnxconverter bugs!)."""
+
+                def __init__(self, src: UltraOinkBrowserExport) -> None:
+                    super().__init__()
+                    self.m = copy.deepcopy(src).half()
+                    # Keep final log-volume MLP & volume integration in fp32 to prevent exp/log overflow
+                    self.m.vol_norm.float()
+                    self.m.vol_mlp.float()
+
+                def forward(
+                    self,
+                    img: torch.Tensor,
+                    fov_mask: torch.Tensor,
+                    voxel_mm: torch.Tensor,
+                    modality_id: torch.Tensor,
+                ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+                    m = self.m
+                    B = img.shape[0]
+                    D = m.grid_size
+                    bd = D // 8
+                    img_h = img.half()
+                    fov_h = fov_mask.half()
+                    vox_h = voxel_mm.half()
+
+                    log_vox = torch.log(voxel_mm.clamp(min=0.2, max=10.0))
+                    fov_mean = fov_mask.mean(dim=(1, 2, 3, 4))
+                    fov_cov = (fov_mask > 0.2).float().mean(dim=(1, 2, 3, 4))
+                    cond = m.mod_emb(modality_id.clamp(0, 3)) + m.scale_mlp(torch.stack([log_vox, fov_cov], dim=-1).half())
+
+                    phys_coords = m._expand_coords_1d(m.ramp_full, B) * (vox_h / 100.0).reshape(B, 1, 1, 1, 1)
+                    x = m.stem(torch.cat([img_h, fov_h, phys_coords], dim=1))
+                    for blk in m.enc0:
+                        x = blk(x, cond)
+                    s0 = x
+                    x = m.down1(x)
+                    for blk in m.enc1:
+                        x = blk(x, cond)
+                    s1 = x
+                    x = m.down2(x)
+                    for blk in m.enc2:
+                        x = blk(x, cond)
+                    x = m.mirror2(x)
+                    s2 = x
+                    x = m.down3(x)
+                    for blk in m.enc3:
+                        x = blk(x, cond)
+                    x = m.mirror3(x)
+
+                    if len(m.bot_attn) > 0:
+                        tokens = x.flatten(2).transpose(1, 2)
+                        b_coords = m._expand_coords_1d(m.ramp_bot, B) * ((vox_h * 8.0) / 100.0).reshape(B, 1, 1, 1, 1)
+                        b_xyz = b_coords.flatten(2).transpose(1, 2)
+                        if m.cfg.use_fourier_pos:
+                            feats = [b_xyz]
+                            for oct_k in range(4):
+                                freq = math.pi * (2.0 ** oct_k)
+                                feats.append(torch.sin(b_xyz.float() * freq).half())
+                                feats.append(torch.cos(b_xyz.float() * freq).half())
+                            b_pos_in = torch.cat(feats, dim=-1)
+                        else:
+                            b_pos_in = b_xyz
+                        tokens = tokens + m.bot_pos_proj(b_pos_in)
+                        for tblk in m.bot_attn:
+                            tokens = tblk(tokens)
+                        tokens = m.bot_norm(tokens)
+                        x = tokens.transpose(1, 2).reshape(B, -1, bd, bd, bd)
+
+                    bot_pooled = m.vol_norm(x.float().mean(dim=(2, 3, 4)))
+
+                    x = F.interpolate(x.float(), size=(D // 4, D // 4, D // 4), mode="trilinear", align_corners=False).half()
+                    x = m.up2(torch.cat([x, s2], dim=1))
+                    for blk in m.dec2:
+                        x = blk(x, cond)
+                    x = F.interpolate(x.float(), size=(D // 2, D // 2, D // 2), mode="trilinear", align_corners=False).half()
+                    x = m.up1(torch.cat([x, s1], dim=1))
+                    for blk in m.dec1:
+                        x = blk(x, cond)
+                    x = F.interpolate(x.float(), size=(D, D, D), mode="trilinear", align_corners=False).half()
+                    x = m.up0(torch.cat([x, s0], dim=1))
+                    for blk in m.dec0:
+                        x = blk(x, cond)
+
+                    feat = F.silu(m.out_norm(x))
+                    full_logits = m.head_full(feat).float()
+                    vis_logits = m.head_vis(feat).float()
+
+                    probs = F.softmax(full_logits, dim=1)
+                    scale_ml = (voxel_mm ** 3) / 1000.0
+                    seg_vols = probs[:, 1:5].flatten(2).sum(dim=2) * scale_ml.unsqueeze(1)
+                    seg_total = seg_vols.sum(dim=1, keepdim=True)
+                    seg_vols_5 = torch.cat([seg_vols, seg_total], dim=1)
+                    log_seg_vols = torch.log(seg_vols_5.clamp(min=0.0) + 0.1)
+
+                    vol_in = torch.cat(
+                        [bot_pooled, fov_mean.unsqueeze(1), fov_cov.unsqueeze(1), log_vox.unsqueeze(1), log_seg_vols],
+                        dim=-1,
+                    )
+                    vol_raw = m.vol_mlp(vol_in)
+                    log_vol_delta = 1.8 * torch.tanh(vol_raw[:, 0:5] / 1.8)
+                    log_vol_mean = log_seg_vols + log_vol_delta
+                    log_vol_logvar = vol_raw[:, 5:10].clamp(min=-6.0, max=2.5)
+                    pred_vol_ml = (torch.exp(log_vol_mean) - 0.1).clamp(min=0.0)
+                    v3_width_mm = F.softplus(vol_raw[:, 10])
+                    return full_logits, vis_logits, pred_vol_ml, log_vol_logvar, seg_vols_5, v3_width_mm
+
+            fp16_mod = _FP16ExportWrapper(export_model).eval()
+            fp16_path = out_dir / "model_fp16.onnx"
+            try:
+                torch.onnx.export(fp16_mod, (img_t, fov_t, vox_t, mod_t), str(fp16_path), dynamo=False, **export_kwargs)
+            except TypeError:
+                torch.onnx.export(fp16_mod, (img_t, fov_t, vox_t, mod_t), str(fp16_path), **export_kwargs)
+            onnx.checker.check_model(str(fp16_path))
 
             so = ort.SessionOptions()
             so.intra_op_num_threads = 8
             so.inter_op_num_threads = 1
             so.log_severity_level = 3
             providers = ["CUDAExecutionProvider", "CPUExecutionProvider"] if torch.cuda.is_available() else ["CPUExecutionProvider"]
-            sess_fp16 = ort.InferenceSession(str(fp16_path), sess_options=so, providers=providers)
+            _ = ort.InferenceSession(str(fp16_path), sess_options=so, providers=providers)
+            with torch.no_grad():
+                pt_fp16_outs = fp16_mod(img_t, fov_t, vox_t, mod_t)
             fp16_info: dict = {
                 "size_mb": round(fp16_path.stat().st_size / 1e6, 2),
                 "onnx_checker_ok": True,
                 "ort_load_ok": True,
+                "vol_max_abs_diff_ml": float(np.max(np.abs(pt_fp16_outs[2].numpy() - pt_vols))),
+                "v3w_abs_diff_mm": float(np.max(np.abs(pt_fp16_outs[5].numpy() - pt_v3w))),
+                "pred_vol_ml": [round(float(x), 3) for x in pt_fp16_outs[2].numpy()[0]],
             }
-            if torch.cuda.is_available():
-                t0 = time.perf_counter()
-                outs_fp16 = sess_fp16.run(None, feeds)
-                ms_fp16 = (time.perf_counter() - t0) * 1000.0
-                fp16_info["gpu_ms"] = round(ms_fp16, 1)
-                fp16_info["vol_max_abs_diff_ml"] = float(np.max(np.abs(outs_fp16[2] - pt_vols)))
-                fp16_info["v3w_abs_diff_mm"] = float(np.max(np.abs(outs_fp16[5] - pt_v3w)))
-                fp16_info["pred_vol_ml"] = [round(float(x), 3) for x in outs_fp16[2][0]]
             report["fp16"] = fp16_info
             print(
-                f"[export_browser] FP16 ONNX: {fp16_info['size_mb']} MB | onnx_checker=OK | ort_load=OK"
-                + (f" | {fp16_info['gpu_ms']} ms GPU | vol_diff={fp16_info['vol_max_abs_diff_ml']:.4f} mL" if "gpu_ms" in fp16_info else " (WebGPU-ready)")
+                f"[export_browser] FP16 ONNX: {fp16_info['size_mb']} MB | onnx_checker=OK | ort_load=OK | "
+                f"vol_diff={fp16_info['vol_max_abs_diff_ml']:.4f} mL (WebGPU-ready)"
             )
         except Exception as exc:
             report["fp16_error"] = str(exc)

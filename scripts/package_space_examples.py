@@ -266,7 +266,10 @@ def main() -> None:
             ("fetal_SB_atlas_GA31_operated", "Fetal Spina Bifida Hydrocephalus 3D MRI — GA 31w (CC0 Public Domain)"),
         ]:
             cand_dir = sb_root / folder
-            t2_cand = next((p for p in sorted(cand_dir.glob("*.nii*")) if "mask" not in p.name.lower() and "seg" not in p.name.lower() and "label" not in p.name.lower()), None) if cand_dir.is_dir() else None
+            t2_cand = cand_dir / "srr.nii.gz" if (cand_dir / "srr.nii.gz").is_file() else (
+                next((p for p in sorted(cand_dir.glob("*.nii*")) if all(x not in p.name.lower() for x in ("mask", "seg", "label", "lmk", "parc"))), None)
+                if cand_dir.is_dir() else None
+            )
             if t2_cand is not None:
                 mri_can, vox_mm = _canonicalize_nifti_mri(t2_cand, D)
                 sub = ex_dir / folder
