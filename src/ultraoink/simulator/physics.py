@@ -536,19 +536,36 @@ def simulate_ultrasound_batch(
         us_raw = us_raw * bias_3d * geom_fov
 
     # 7. Exact Real-US-Matched Per-Sample In-Frustum Percentile Normalization [p1, p99.5] -> [0, 1]
-    # Matches prepare_remind_paired._normalize_us() & real neonatal 3D US intensity/contrast distribution!
+    # Matches prepare_remind_paired._normalize_us() & real neonatal/TCS 3D US intensity distributions!
+    skull_bin = (acoustic_seg == 11)
+    if skull_hu is not None:
+        skull_bin = skull_bin | (skull_hu[:, 0] > 0.15)
     us_vol = torch.zeros_like(us_raw)
     for b in range(B):
         m_b = geom_fov[b, 0] > 0.5
         if int(m_b.sum().item()) > 32:
-            fg = us_raw[b, 0][m_b]
+            raw_b = us_raw[b, 0]
+            wid_b = int(window_ids[b].item())
+            # Real adult intact-skull TCS (wid==2) shows a blazingly bright contralateral skull inner-table arc
+            # that dominates [p1, p99.5] dynamic range, making brain interior dark with subtle bright midline walls!
+            is_bright_skull_tcs = clinical_low_cnr and (wid_b == 2) and (float(torch.rand(1).item()) < 0.65)
+            if is_bright_skull_tcs:
+                sk_b = skull_bin[b] & m_b
+                if int(sk_b.sum().item()) > 16:
+                    boost = float(torch.empty(1).uniform_(2.2, 4.5).item())
+                    raw_b = torch.where(sk_b, raw_b * boost + 0.15, raw_b)
+            fg = raw_b[m_b]
             p_lo = torch.quantile(fg, 0.01)
             p_hi = torch.quantile(fg, 0.995)
             denom = (p_hi - p_lo).clamp(min=1e-4)
-            u_b = ((us_raw[b, 0] - p_lo) / denom).clamp(0.0, 1.0)
-            # Random display gamma & mild baseline lift covering ReMIND (q10=0.04) -> Neonatal (q10=0.16)
-            gamma_b = float(torch.empty(1).uniform_(0.68, 1.32).item())
-            lift_b = float(torch.empty(1).uniform_(0.00, 0.09).item())
+            u_b = ((raw_b - p_lo) / denom).clamp(0.0, 1.0)
+            # Random display gamma & mild baseline lift covering ReMIND (q10=0.04) -> Neonatal -> Dark Adult TCS
+            if is_bright_skull_tcs:
+                gamma_b = float(torch.empty(1).uniform_(1.15, 2.35).item())
+                lift_b = float(torch.empty(1).uniform_(0.00, 0.03).item())
+            else:
+                gamma_b = float(torch.empty(1).uniform_(0.68, 1.32).item())
+                lift_b = float(torch.empty(1).uniform_(0.00, 0.09).item())
             u_b = (lift_b + (1.0 - lift_b) * u_b.pow(gamma_b)).clamp(0.0, 1.0)
             us_vol[b, 0] = u_b * m_b.float()
 
