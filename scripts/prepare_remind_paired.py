@@ -31,10 +31,13 @@ from ultraoink.data.splits import build_zero_leakage_splits, save_split_manifest
 
 
 def _canonical_case_id(name: str) -> str:
-    # Handle ReMIND2Reg_0051_0000.nii.gz -> 0051 (first 3-4 digit group after prefix)
+    # Handle ReMIND2Reg_0051_0000.nii.gz -> 0051, Case12-US-before.nii.gz -> Case12
     m = re.search(r"ReMIND2Reg_(\d{3,4})", name, re.IGNORECASE)
     if m:
         return m.group(1)
+    m_case = re.search(r"Case[_-]?(\d{1,4})", name, re.IGNORECASE)
+    if m_case:
+        return f"case{int(m_case.group(1)):03d}"
     m2 = re.search(r"(\d{3,4})", name)
     return m2.group(1) if m2 else name
 
@@ -63,6 +66,7 @@ def main() -> None:
     ap.add_argument("--mri-dir", required=True, help="Directory containing paired pre-op MRI NIfTI files")
     ap.add_argument("--seg-dir", required=True, help="Directory containing SynthSeg masks for paired MRIs")
     ap.add_argument("--cohort", default="remind2reg")
+    ap.add_argument("--us-substring", default="", help="Optional case-insensitive substring filter for US files (e.g. 'us-before')")
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--grid-size", type=int, default=96)
     ap.add_argument("--external-locked-test", action="store_true", help="Reserve 100% of this cohort as locked_test")
@@ -94,11 +98,15 @@ def main() -> None:
                 mri_by_id[cid] = p
 
     us_files: list[tuple[str, Path]] = []
+    us_sub = args.us_substring.lower().strip()
     for p in sorted(Path(args.us_dir).rglob("*.nii*")):
         n = p.name.lower()
         if "seg" in n or "mask" in n:
             continue
-        if _is_remind2reg_us(p.name) or "us" in n or "ultrasound" in str(p).lower():
+        if us_sub:
+            if us_sub in n:
+                us_files.append((_canonical_case_id(p.name), p))
+        elif _is_remind2reg_us(p.name) or "us" in n or "ultrasound" in str(p).lower():
             us_files.append((_canonical_case_id(p.name), p))
 
     print(f"[{args.cohort}] Found segs={len(seg_by_id)}, mris={len(mri_by_id)}, us={len(us_files)}")
