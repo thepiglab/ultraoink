@@ -34,6 +34,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--runs-dir", required=True)
     ap.add_argument("--prefix", default="w2_")
+    ap.add_argument("--match-step", type=int, default=0, help="If >0, compare runs at this exact matched step")
     ap.add_argument("--scale-runs", default="w2_scale_w050,w2_scale_w075,w2_muon_lr30_w10,w2_scale_w150,w2_scale_w200,w2_scale_w250")
     args = ap.parse_args()
 
@@ -42,7 +43,11 @@ def main() -> None:
     for p in sorted(runs_dir.glob(f"{args.prefix}*/metrics.json")):
         d = json.loads(p.read_text(encoding="utf-8"))
         meta = d["meta"]
-        ev = d.get("best_eval", {})
+        if args.match_step > 0:
+            hist = [h for h in d.get("history", []) if h.get("step") == args.match_step]
+            ev = hist[0] if hist else {}
+        else:
+            ev = d.get("best_eval", {})
         if not ev:
             continue
         us = ev["us_sim_val"]

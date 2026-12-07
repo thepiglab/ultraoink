@@ -47,7 +47,8 @@ def apply_procedural_pathology_batch(
     p_lifespan_scale: float = 0.45,
     p_flip_lr: float = 0.50,
     p_cavity: float = 0.25,
-    max_rot_deg: float = 18.0,
+    max_rot_deg: float = 24.0,
+    max_shift_frac: float = 0.14,
 ) -> dict[str, torch.Tensor]:
     """Apply fast batched GPU 3D anatomical & pathology augmentations.
 
@@ -116,6 +117,10 @@ def apply_procedural_pathology_batch(
     R = R * zoom_factor.view(B, 1, 1)
 
     grid = torch.einsum("bdhwi,bji->bdhwj", base_grid, R)
+    # 3D random spatial translation (breaks box-center shortcut for off-center real 3D US crops/sweeps!)
+    if max_shift_frac > 0.0:
+        shift = (torch.rand(B, 3, device=device) * 2.0 - 1.0) * max_shift_frac
+        grid = grid + shift.view(B, 1, 1, 1, 3)
 
     # 4. Smooth diffeomorphic ventricular dilation / contraction (Hydrocephalus <-> Slit ventricles!)
     # Pulling sampling coords *inward* toward ventricle centroids expands the ventricles smoothly,

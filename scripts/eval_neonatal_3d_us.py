@@ -96,10 +96,10 @@ def main() -> None:
         fov = (canvas > 1.0).astype(np.float32)
         fg = canvas[fov > 0.5]
         p1, p99 = np.percentile(fg, [1.0, 99.5])
-        us_norm = np.clip((canvas - p1) / max(float(p99 - p1), 1e-5), 0.0, 1.0) * fov
+        us_norm = (np.clip((canvas - float(p1)) / max(float(p99 - p1), 1e-5), 0.0, 1.0) * fov).astype(np.float32)
 
-        us_t = torch.from_numpy(us_norm).view(1, 1, D, D, D).to(device)
-        fov_t = torch.from_numpy(fov).view(1, 1, D, D, D).to(device)
+        us_t = torch.from_numpy(us_norm).view(1, 1, D, D, D).to(device, dtype=torch.float32)
+        fov_t = torch.from_numpy(fov).view(1, 1, D, D, D).to(device, dtype=torch.float32)
         vox_t = torch.tensor([vox_mm], dtype=torch.float32, device=device)
         mod_t = torch.ones(1, dtype=torch.long, device=device)
 

@@ -172,9 +172,13 @@ def simulate_ultrasound_batch(
 
     s_lut = (base_s * (0.75 + 0.50 * torch.rand(B, n_cls, device=device))).clamp(0.0, 1.25)
     s_lut[:, 0] = 0.008 + 0.020 * torch.rand(B, device=device)
-    # Ventricular CSF is genuinely anechoic (low backscatter) with realistic mild acoustic clutter!
-    s_lut[:, 1:5] = 0.004 + 0.032 * torch.rand(B, 4, device=device)
-    s_lut[:, 12] = 0.005 + 0.035 * torch.rand(B, device=device)
+    # Ventricular CSF: genuinely anechoic most of the time, with realistic low-CNR clinical clutter (p=0.25)
+    s_lut[:, 1:5] = 0.004 + 0.035 * torch.rand(B, 4, device=device)
+    low_cnr = torch.rand(B, device=device) < 0.25
+    if low_cnr.any():
+        haze = torch.empty(int(low_cnr.sum().item()), 4, device=device).uniform_(0.05, 0.16)
+        s_lut[low_cnr, 1:5] = s_lut[low_cnr, 1:5] + haze
+    s_lut[:, 12] = 0.005 + 0.045 * torch.rand(B, device=device)
 
     # Calibrated window-specific skull acoustic transparency
     # Remember synthetic skull shell is ~2 voxels (~3-4 mm); scale attenuation to match real window physics:
@@ -231,11 +235,12 @@ def simulate_ultrasound_batch(
                 [rad * math.sin(phi) * math.cos(theta), rad * math.sin(phi) * math.sin(theta), rad * math.cos(phi)],
                 device=device,
             )
-            target[b] = torch.empty(3, device=device).uniform_(-0.28, 0.28)
-            half_el[b] = float(torch.empty(1).uniform_(24.0, 46.0).item()) * math.pi / 180.0
-            half_az[b] = float(torch.empty(1).uniform_(24.0, 46.0).item()) * math.pi / 180.0
-            freq_mhz[b] = float(torch.empty(1).uniform_(3.0, 7.0).item())
-            r_max_norm[b] = float(torch.empty(1).uniform_(1.15, 1.85).item())
+            target[b] = torch.empty(3, device=device).uniform_(-0.30, 0.30)
+            # Span narrow surgical cones (matching RESECT 0.02 / ReMIND 0.08) up to wide craniotomy sweeps!
+            half_el[b] = float(torch.empty(1).uniform_(16.0, 46.0).item()) * math.pi / 180.0
+            half_az[b] = float(torch.empty(1).uniform_(16.0, 46.0).item()) * math.pi / 180.0
+            freq_mhz[b] = float(torch.empty(1).uniform_(3.0, 7.5).item())
+            r_max_norm[b] = float(torch.empty(1).uniform_(0.90, 1.85).item())
         elif wid == 1:
             # Neonatal transfontanellar: anterior fontanelle near superior-anterior vertex (wide 3D fan!)
             p0[b] = torch.tensor(
@@ -455,6 +460,14 @@ def simulate_ultrasound_batch(
     if float(torch.rand(1).item()) < 0.45:
         sigma_rec = float(torch.empty(1).uniform_(0.35, 0.60).item())
         us_raw = _gaussian_blur_3d(us_raw, sigma_rec) * geom_fov
+
+    # Smooth 3D multiplicative ultrasound gain / TGC inhomogeneity bias field (real clinical scanner sliders!)
+    do_bias = torch.rand(B, device=device) < 0.65
+    if do_bias.any():
+        low_grid = torch.randn(B, 1, 4, 4, 4, device=device) * 0.38
+        bias_3d = torch.exp(F.interpolate(low_grid, size=(D, H, W), mode="trilinear", align_corners=False)).clamp(0.45, 2.1)
+        bias_3d = torch.where(do_bias.view(B, 1, 1, 1, 1), bias_3d, torch.ones_like(bias_3d))
+        us_raw = us_raw * bias_3d * geom_fov
 
     # 7. Exact Real-US-Matched Per-Sample In-Frustum Percentile Normalization [p1, p99.5] -> [0, 1]
     # Matches prepare_remind_paired._normalize_us() & real neonatal 3D US intensity/contrast distribution!
