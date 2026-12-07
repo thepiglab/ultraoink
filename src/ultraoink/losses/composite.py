@@ -380,12 +380,14 @@ def compute_us_jepa_loss(
     jepa_reg: str = "sigreg",
     w_segreg_ms: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Self-supervised US-JEPA (SALT-style) objective on unlabeled real 3D ultrasound.
+    """Pure-Latent Self-Supervised US-JEPA (SALT/LeJEPA-style) objective on unlabeled real 3D US.
 
-    Teacher (EMA/clean real US) provides target bottleneck spatial tokens + soft in-FOV probabilities.
-    Student sees cone-masked + gain/speckle-perturbed real US and must:
-      1. Predict teacher's latent tokens in the MASKED-OUT real US region (genuine 3D US-JEPA!)
-      2. Stay pixel-consistent with teacher's soft segmentation inside the SHARED visible FOV!
+    Teacher (EMA/clean real US) provides target bottleneck spatial tokens ONLY — NO ungrounded
+    pseudo-label logit KL or scalar volume self-distillation (which Wave 7B ablation proved
+    can trigger background-logit collapse and exponential volume runaway without voxel anchors!).
+    Student sees cone-masked + gain/speckle-perturbed real US and predicts teacher's bottleneck
+    latent tokens in the masked-out region while `SIGReg`/`VCReg` + optional multi-scale `SegReg`
+    enforce non-collapsed, isotropic features.
     """
     f_s = F.normalize(out_student.get("jepa_pred_feat", out_student["brainid_feat"]).float(), dim=1)
     f_t = F.normalize(out_teacher["brainid_feat"].detach().float(), dim=1)
@@ -399,17 +401,7 @@ def compute_us_jepa_loss(
     sl1_err = F.smooth_l1_loss(f_s, f_t, beta=0.2, reduction="none").mean(dim=1, keepdim=True)
     l_jepa = ((cos_err + sl1_err) * w_bot).sum() / w_bot.sum().clamp(min=1.0)
 
-    # Consistent segmentation inside the shared visible cone (speckle/gain/dropout equivariance)
-    shared = ((fov_clean > 0.5) & (fov_masked > 0.5)).float()  # [B, 1, D, H, W]
-    s_logp = F.log_softmax(out_student["vis_logits"].float() / temp, dim=1)
-    t_prob = F.softmax(out_teacher["vis_logits"].detach().float() / temp, dim=1)
-    kl_map = (t_prob * (torch.log(t_prob.clamp(min=1e-6)) - s_logp)).sum(dim=1, keepdim=True) * (temp * temp)
-    l_cons = (kl_map * shared).sum() / shared.sum().clamp(min=1.0)
-
-    # Volume stability between clean real US and masked/perturbed real US + LeJEPA SIGReg/VCReg/SegReg!
-    l_vol = F.smooth_l1_loss(
-        out_student["log_vol_mean"].float(), out_teacher["log_vol_mean"].detach().float(), beta=0.15
-    )
+    # Pure latent anti-collapse regularization (LeJEPA SIGReg / VICReg VCReg + optional Multi-Scale SegReg)
     l_sigreg = compute_latent_reg_loss(out_student["brainid_feat"], mode=jepa_reg, max_samples=2048)
     l_ms = l_sigreg.new_zeros(())
     if w_segreg_ms > 0.0 and jepa_reg != "none":
@@ -421,11 +413,11 @@ def compute_us_jepa_loss(
         if ms_t:
             l_ms = sum(ms_t) / float(len(ms_t))
 
-    total = l_jepa + 0.35 * l_cons + 0.20 * l_vol + 0.10 * l_sigreg + w_segreg_ms * l_ms
+    total = l_jepa + 0.12 * l_sigreg + w_segreg_ms * l_ms
     return total, {
         "loss": float(total.detach().item()),
         "l_jepa": float(l_jepa.detach().item()),
-        "l_cons": float(l_cons.detach().item()),
-        "l_vol": float(l_vol.detach().item()),
+        "l_cons": 0.0,
+        "l_vol": 0.0,
         "l_sigreg": float(l_sigreg.detach().item()),
     }
