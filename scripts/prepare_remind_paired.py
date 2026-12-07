@@ -60,6 +60,77 @@ def _normalize_us(us: np.ndarray, fov: np.ndarray) -> np.ndarray:
     return (out * (fov > 0.5)).astype(np.float32)
 
 
+def _parse_mni_tag_landmarks(tag_path: Path) -> tuple[np.ndarray, np.ndarray] | None:
+    """Parse an MNI `.tag` 2-volume landmark file into (pts_vol1 [N,3], pts_vol2 [N,3]) in world mm."""
+    if not tag_path.is_file():
+        return None
+    pts1, pts2 = [], []
+    for line in tag_path.read_text(errors="ignore").splitlines():
+        if '"' not in line:
+            continue
+        nums = re.findall(r"[-+]?\d*\.\d+|[-+]?\d+", line)
+        if len(nums) >= 6:
+            vals = [float(x) for x in nums[:6]]
+            pts1.append(vals[:3])
+            pts2.append(vals[3:6])
+    if len(pts1) < 4:
+        return None
+    return np.asarray(pts1, dtype=np.float64), np.asarray(pts2, dtype=np.float64)
+
+
+def _fit_rigid_kabsch(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
+    """Solve 4x4 rigid transform T such that (T @ [src, 1]^T)[:3] ~= dst."""
+    cs = src.mean(axis=0)
+    cd = dst.mean(axis=0)
+    H = (src - cs).T @ (dst - cd)
+    U, _, Vt = np.linalg.svd(H)
+    R = Vt.T @ U.T
+    if np.linalg.det(R) < 0:
+        Vt[-1, :] *= -1.0
+        R = Vt.T @ U.T
+    t = cd - R @ cs
+    T = np.eye(4, dtype=np.float64)
+    T[:3, :3] = R
+    T[:3, 3] = t
+    return T
+
+
+def _apply_resect_landmarks_if_available(
+    us_img: nib.Nifti1Image,
+    mri_img: nib.Nifti1Image,
+    us_path: Path,
+) -> tuple[nib.Nifti1Image, float, float]:
+    """If an expert MNI `*-MRI-beforeUS.tag` landmark file sits beside `us_path`, rigidly
+    align the ultrasound world affine into MRI world space and return (aligned_us, tre_before, tre_after)."""
+    case_dir = us_path.parent.parent
+    tag_cands = sorted((case_dir / "Landmarks").glob("*MRI-beforeUS*.tag"))
+    if not tag_cands:
+        return us_img, float("nan"), float("nan")
+    parsed = _parse_mni_tag_landmarks(tag_cands[0])
+    if parsed is None:
+        return us_img, float("nan"), float("nan")
+    p_mri, p_us = parsed
+    # Verify volume-1 vs volume-2 ordering by checking which point cloud lies inside US bounding box
+    us_corners = np.array(
+        [[i, j, k, 1.0] for i in (0, us_img.shape[0] - 1) for j in (0, us_img.shape[1] - 1) for k in (0, us_img.shape[2] - 1)],
+        dtype=np.float64,
+    )
+    us_world = (us_img.affine @ us_corners.T)[:3].T
+    us_lo, us_hi = us_world.min(axis=0) - 5.0, us_world.max(axis=0) + 5.0
+    in1 = int(np.all((p_mri >= us_lo) & (p_mri <= us_hi), axis=1).sum())
+    in2 = int(np.all((p_us >= us_lo) & (p_us <= us_hi), axis=1).sum())
+    if in1 > in2:
+        p_mri, p_us = p_us, p_mri
+
+    tre_before = float(np.linalg.norm(p_mri - p_us, axis=1).mean())
+    T = _fit_rigid_kabsch(p_us, p_mri)
+    p_aligned = (T[:3, :3] @ p_us.T).T + T[:3, 3]
+    tre_after = float(np.linalg.norm(p_mri - p_aligned, axis=1).mean())
+    new_affine = T @ us_img.affine.astype(np.float64)
+    aligned_us = nib.Nifti1Image(np.asarray(us_img.dataobj, dtype=np.float32), new_affine)
+    return aligned_us, tre_before, tre_after
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Prepare paired real 3D ultrasound + MRI ventricle benchmark.")
     ap.add_argument("--us-dir", required=True, help="Directory containing 3D ultrasound NIfTI files")
@@ -118,6 +189,9 @@ def main() -> None:
         seg_img = nib.load(seg_by_id[cid])
         mri_img = nib.load(mri_by_id[cid])
         us_img = nib.load(us_path)
+        us_img, tre_before, tre_after = _apply_resect_landmarks_if_available(us_img, mri_img, us_path)
+        if not np.isnan(tre_before):
+            print(f"  [{cid}] Landmark rigid align: TRE {tre_before:.2f} mm -> {tre_after:.2f} mm")
 
         # Resample real 3D US directly onto the paired MRI SynthSeg world space via world affines
         us_in_seg = resample_from_to(us_img, (seg_img.shape[:3], seg_img.affine), order=1, cval=0.0)
@@ -182,9 +256,17 @@ def main() -> None:
         else:
             v3_width_mm = 0.0
 
-        # Check what fraction of total ventricles falls inside the real US FOV
+        # Check what fraction of total ventricles falls inside the real US FOV + physical CSF contrast QC
         vent_mask = maps["vent_seg"] > 0
-        vent_fov_frac = float((vent_mask & (fov_mask > 0.5)).sum() / max(int(vent_mask.sum()), 1))
+        fov_bool = fov_mask > 0.5
+        vent_fov_frac = float((vent_mask & fov_bool).sum() / max(int(vent_mask.sum()), 1))
+        in_v = vent_mask & fov_bool
+        in_bg = (~vent_mask) & fov_bool
+        if int(in_v.sum()) >= 20 and int(in_bg.sum()) >= 50:
+            csf_contrast = float(np.median(us_norm[in_bg]) - np.median(us_norm[in_v]))
+        else:
+            csf_contrast = float("nan")
+        voxel_aligned = bool((not np.isnan(csf_contrast)) and (csf_contrast > 0.03) and (vent_fov_frac >= 0.05))
 
         stem = us_path.name.replace(".nii.gz", "").replace(".nii", "")
         sample_id = f"{args.cohort}__{cid}__{stem}"
@@ -221,6 +303,10 @@ def main() -> None:
                 "v3_width_mm": v3_width_mm,
                 "fov_cov": fov_cov,
                 "vent_fov_frac": vent_fov_frac,
+                "csf_contrast": None if np.isnan(csf_contrast) else round(csf_contrast, 4),
+                "voxel_aligned": voxel_aligned,
+                "tre_before_mm": None if np.isnan(tre_before) else round(tre_before, 2),
+                "tre_after_mm": None if np.isnan(tre_after) else round(tre_after, 2),
             }
         )
 

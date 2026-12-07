@@ -34,8 +34,16 @@ from torch.utils.data import DataLoader, Dataset
 
 from ultraoink.data.pathology import apply_local_fov_crop_batch, apply_procedural_pathology_batch
 from ultraoink.data.splits import load_split_manifest
-from ultraoink.eval.metrics import compute_dice_per_class, summarize_volume_predictions
-from ultraoink.losses.composite import compute_fetal_2d_lv_loss, compute_ultraoink_loss
+from ultraoink.eval.metrics import (
+    compute_dice_per_class,
+    compute_honest_infov_dice,
+    summarize_volume_predictions,
+)
+from ultraoink.losses.composite import (
+    compute_fetal_2d_lv_loss,
+    compute_ultraoink_loss,
+    compute_us_jepa_loss,
+)
 from ultraoink.models.ultraoink3d import UltraOink3D, UltraOinkConfig
 from ultraoink.optim.muon import build_mup_optimizers
 from ultraoink.simulator.physics import WINDOW_NAMES, simulate_ultrasound_batch
@@ -116,6 +124,101 @@ class RealPairedUSDataset(Dataset):
             torch.from_numpy(vols.astype(np.float32)),
             torch.tensor(float(v3w), dtype=torch.float32),
         )
+
+
+class CTSkullBrainDataset(Dataset):
+    """Loads Brain CT + real patient skull-HU `.npz` volumes (`ct_store_*`) for unified
+    MRI/CT/US foundation training and real-temporal-bone Transcranial US physics simulation."""
+
+    def __init__(self, store_dir: Path, records: list[dict[str, Any]], ram_cache: bool = True) -> None:
+        self.store_dir = store_dir
+        self.records = records
+        self.ram_cache = ram_cache
+        self._cache: dict[int, tuple[np.ndarray, ...]] = {}
+        if ram_cache:
+            for i in range(len(records)):
+                self._cache[i] = self._read_disk(i)
+
+    def _read_disk(self, idx: int) -> tuple[np.ndarray, ...]:
+        z = np.load(self.store_dir / self.records[idx]["npz_rel"])
+        return (
+            z["ct"].astype(np.float16),
+            z["skull_hu"].astype(np.float16),
+            z["acoustic_seg"].astype(np.uint8),
+            z["vent_seg"].astype(np.uint8),
+            z["anchors"].astype(np.uint8),
+            np.float32(z["voxel_mm"]),
+        )
+
+    def __len__(self) -> int:
+        return len(self.records)
+
+    def __getitem__(self, idx: int):
+        ct, skull, ac, vent, anc, vox = self._cache[idx] if self.ram_cache else self._read_disk(idx)
+        return (
+            torch.from_numpy(ct.astype(np.float32)).unsqueeze(0),
+            torch.from_numpy(skull.astype(np.float32)).unsqueeze(0),
+            torch.from_numpy(ac.astype(np.int64)),
+            torch.from_numpy(vent.astype(np.int64)),
+            torch.from_numpy(anc.astype(np.float32)),
+            torch.tensor(float(vox), dtype=torch.float32),
+        )
+
+
+class UnlabeledRealUSDataset(Dataset):
+    """Loads unlabeled real 3D ultrasound volumes (e.g., all train ReMIND + neonatal 3D US)
+    for self-supervised US-JEPA (SALT) latent-prediction training without misaligned masks."""
+
+    def __init__(self, items: list[tuple[np.ndarray, np.ndarray, np.float32]]) -> None:
+        self.items = items
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+    def __getitem__(self, idx: int):
+        us, fov, vox = self.items[idx]
+        return (
+            torch.from_numpy(us.astype(np.float32)).unsqueeze(0),
+            torch.from_numpy(fov.astype(np.float32)).unsqueeze(0),
+            torch.tensor(float(vox), dtype=torch.float32),
+        )
+
+
+@torch.no_grad()
+def _mask_and_perturb_real_us(us: torch.Tensor, fov: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Asymmetric US-JEPA student corruption: masks 25-45% of active real US cone + adds
+    multiplicative gain bias, gamma jitter, and speckle/haze perturbation."""
+    device = us.device
+    B, _, D, H, W = us.shape
+    us_s = us.clone()
+    fov_s = fov.clone()
+
+    # Smooth 3D gain/TGC bias + contrast gamma + light haze
+    bc = torch.randn(B, 1, 5, 5, 5, device=device) * 0.30
+    bias = torch.exp(F.interpolate(bc, size=(D, H, W), mode="trilinear", align_corners=True))
+    gamma = torch.empty(B, 1, 1, 1, 1, device=device).uniform_(0.70, 1.35)
+    us_s = (us_s * bias).clamp(0.0, 1.0).pow(gamma)
+    speck = 1.0 + torch.randn_like(us_s) * 0.08
+    us_s = (us_s * speck).clamp(0.0, 1.0)
+
+    # Half-space + random 3D block masking of 25-45% of active US cone for true 3D US-JEPA!
+    gd = torch.linspace(-1.0, 1.0, D, device=device)
+    zz, yy, xx = torch.meshgrid(gd, gd, gd, indexing="ij")
+    coords = torch.stack([xx, yy, zz], dim=-1)
+    for b in range(B):
+        active = fov_s[b, 0] > 0.5
+        if int(active.sum().item()) > 256:
+            nv = torch.randn(3, device=device)
+            nv = nv / nv.norm().clamp(min=1e-6)
+            proj = (coords * nv.view(1, 1, 1, 3)).sum(dim=-1)
+            vals = proj[active]
+            if vals.numel() > 40000:
+                vals = vals[::4]
+            q = float(torch.empty(1, device=device).uniform_(0.22, 0.45).item())
+            thr = torch.quantile(vals, q)
+            fov_s[b, 0] = fov_s[b, 0] * (proj >= thr).float()
+    us_s = (us_s * fov_s).clamp(0.0, 1.0)
+    return us_s, fov_s
 
 
 class RealFetal2DDataset(Dataset):
@@ -510,8 +613,7 @@ def evaluate_real_paired_us(
             pred_cls = out["full_logits"][0].argmax(dim=0).cpu().numpy()
             true_cls = z["vent_seg"]
             dices.append(compute_dice_per_class(pred_cls, true_cls))
-            in_fov = z["fov_mask"] > 0.5
-            vis_dices.append(compute_dice_per_class(np.where(in_fov, pred_cls, 0), np.where(in_fov, true_cls, 0)))
+            vis_dices.append(compute_honest_infov_dice(pred_cls, true_cls, z["fov_mask"]))
     model.train()
     res = summarize_volume_predictions(
         np.stack(tvs),
@@ -523,9 +625,12 @@ def evaluate_real_paired_us(
         dices if dices else None,
     )
     if vis_dices:
-        res["vis_fov_dice"] = {
-            k: float(np.mean([r[k] for r in vis_dices])) for k in ("lv_left", "lv_right", "v3", "v4", "mean4")
-        }
+        vf: dict[str, float] = {}
+        for k in ("lv_left", "lv_right", "v3", "v4", "mean_present", "fg"):
+            vals = [r[k] for r in vis_dices if k in r and not math.isnan(float(r[k]))]
+            vf[k] = float(np.mean(vals)) if vals else float("nan")
+        vf["mean4"] = vf["mean_present"]
+        res["vis_fov_dice"] = vf
     return res
 
 
@@ -602,6 +707,8 @@ def main() -> None:
     ap.add_argument("--deep-supervision", action="store_true")
     ap.add_argument("--large-kernel", action="store_true")
     ap.add_argument("--fourier-pos", action="store_true")
+    ap.add_argument("--fast-level0", action="store_true", help="Depthwise-separable Level-0 convs (~3x faster CPU-WASM!)")
+    ap.add_argument("--coord-free-local", action="store_true", help="v0.7: replace stem (x,y,z) coords with multi-scale local contrast + Brain-JEPA predictor")
     # Optimization
     ap.add_argument("--optimizer", default="muon", choices=["muon", "cautious_muon", "normuon", "adamw"])
     ap.add_argument("--lr", type=float, default=3.0e-3)
@@ -634,6 +741,18 @@ def main() -> None:
     ap.add_argument("--fetal-2d-prob", type=float, default=0.0, help="Prob of mixing real 2D fetal LV `train` split batches")
     ap.add_argument("--fetal-2d-weight", type=float, default=0.45, help="Loss weight on 2D fetal LV supervision batches")
     ap.add_argument("--v3-boost", type=float, default=1.0, help="Extra loss multiplier on clinically critical 3rd ventricle (V3)")
+    # v0.7 Real-US fidelity, CT+Real-Skull, and Self-Supervised US-JEPA flags
+    ap.add_argument("--clinical-low-cnr", action="store_true", help="v0.7: real-US low-CNR simulator + ependymal walls + tumor/edema decoys")
+    ap.add_argument("--wide-zoom", action="store_true", help="v0.7: wide random zoom [0.78, 1.24] destroying canonical box-center shortcuts")
+    ap.add_argument("--w-full-seg", type=float, default=1.0, help="Full-brain completion seg loss weight")
+    ap.add_argument("--w-vis-seg", type=float, default=0.35, help="In-FOV visible-only seg loss weight (use 2.0 in v0.7!)")
+    ap.add_argument("--p-craniotomy", type=float, default=0.40, help="Craniotomy window prob (use 0.25 in v0.7 for wider clinical mix)")
+    ap.add_argument("--real-aligned-only", action="store_true", help="v0.7: supervise voxel loss ONLY on polarity-QC'd aligned real 3D US")
+    ap.add_argument("--us-jepa-prob", type=float, default=0.0, help="v0.7: self-supervised US-JEPA (SALT) prob on ALL unlabeled real 3D US")
+    ap.add_argument("--us-jepa-weight", type=float, default=0.35, help="Loss weight on self-supervised US-JEPA steps")
+    ap.add_argument("--ct-store-dir", default="", help="v0.7: optional Brain CT + real patient skull-HU store dir")
+    ap.add_argument("--ct-manifest", default="", help="v0.7: zero-leakage manifest_ct_*.json")
+    ap.add_argument("--ct-prob", type=float, default=0.0, help="v0.7: prob of sampling Brain CT + real-CT-skull TCS batches")
     ap.add_argument("--compile", action="store_true")
     ap.add_argument("--seed", type=int, default=20261206)
     args = ap.parse_args()
@@ -660,17 +779,44 @@ def main() -> None:
 
     real_train_iter = None
     real_train_loader = None
-    if args.real_train_prob > 0.0 and args.real_us_dir and args.real_us_manifest:
-        real_train_recs = load_split_manifest(Path(args.real_us_manifest), split="train")
-        if len(real_train_recs) >= args.batch_size:
-            real_train_ds = RealPairedUSDataset(Path(args.real_us_dir), real_train_recs)
-            real_train_loader = DataLoader(real_train_ds, batch_size=args.batch_size, shuffle=True, drop_last=True)
-            real_train_iter = iter(real_train_loader)
-            print(
-                f"[{args.run_name}] Mixed-domain real 3D US enabled: train={len(real_train_recs)} scans "
-                f"(p={args.real_train_prob}->{args.real_prob_end if args.real_prob_end >= 0 else args.real_train_prob}, "
-                f"heavy_aug={args.real_heavy_aug}, distill={args.real_distill}; val/locked_test strictly excluded)"
+    us_jepa_iter = None
+    us_jepa_loader = None
+    if args.real_us_dir and args.real_us_manifest:
+        real_all_train = load_split_manifest(Path(args.real_us_manifest), split="train")
+        if args.real_train_prob > 0.0:
+            real_sup_recs = (
+                [r for r in real_all_train if r.get("voxel_aligned", False)]
+                if args.real_aligned_only
+                else real_all_train
             )
+            if len(real_sup_recs) >= args.batch_size:
+                real_train_ds = RealPairedUSDataset(Path(args.real_us_dir), real_sup_recs)
+                real_train_loader = DataLoader(real_train_ds, batch_size=args.batch_size, shuffle=True, drop_last=True)
+                real_train_iter = iter(real_train_loader)
+                print(
+                    f"[{args.run_name}] Real 3D US supervised enabled: train={len(real_sup_recs)}/{len(real_all_train)} "
+                    f"(aligned_only={args.real_aligned_only}, p={args.real_train_prob}->{args.real_prob_end if args.real_prob_end >= 0 else args.real_train_prob}, "
+                    f"heavy_aug={args.real_heavy_aug}, distill={args.real_distill})"
+                )
+        if args.us_jepa_prob > 0.0 and len(real_all_train) >= args.batch_size:
+            unlab_items = []
+            for r in real_all_train:
+                z = np.load(Path(args.real_us_dir) / r["npz_rel"])
+                unlab_items.append((z["us"].astype(np.float16), z["fov_mask"].astype(np.float16), np.float32(z["voxel_mm"])))
+            us_jepa_ds = UnlabeledRealUSDataset(unlab_items)
+            us_jepa_loader = DataLoader(us_jepa_ds, batch_size=args.batch_size, shuffle=True, drop_last=True)
+            us_jepa_iter = iter(us_jepa_loader)
+            print(f"[{args.run_name}] Self-supervised US-JEPA (SALT) enabled: {len(unlab_items)} real 3D US (p={args.us_jepa_prob}, w={args.us_jepa_weight})")
+
+    ct_train_iter = None
+    ct_train_loader = None
+    if args.ct_prob > 0.0 and args.ct_store_dir and args.ct_manifest:
+        ct_recs = load_split_manifest(Path(args.ct_manifest), split="train")
+        if len(ct_recs) >= args.batch_size:
+            ct_ds = CTSkullBrainDataset(Path(args.ct_store_dir), ct_recs, ram_cache=True)
+            ct_train_loader = DataLoader(ct_ds, batch_size=args.batch_size, shuffle=True, drop_last=True, num_workers=1, pin_memory=True)
+            ct_train_iter = iter(ct_train_loader)
+            print(f"[{args.run_name}] Brain CT + Real-Skull TCS store enabled: train={len(ct_recs)} CTs (p={args.ct_prob})")
 
     fetal_train_iter = None
     fetal_train_loader = None
@@ -696,6 +842,8 @@ def main() -> None:
         use_deep_supervision=args.deep_supervision,
         use_large_kernel=args.large_kernel,
         use_fourier_pos=args.fourier_pos,
+        fast_level0=args.fast_level0,
+        coord_free_local=args.coord_free_local,
     )
     model = UltraOink3D(cfg).to(device)
     ema_model = copy.deepcopy(model).eval() if args.ema_decay > 0.0 else None
@@ -810,6 +958,8 @@ def main() -> None:
                         r_v3w,
                         anchors=r_anc,
                         mri_teacher_feat=r_mri_feat,
+                        w_full_seg=args.w_full_seg,
+                        w_vis_seg=args.w_vis_seg,
                         w_distill=eff_w_distill if r_mri_feat is not None else 0.0,
                         v3_boost=args.v3_boost,
                     )
@@ -819,7 +969,33 @@ def main() -> None:
                     step_stats[k] = step_stats.get(k, 0.0) + v / float(args.grad_accum)
                 continue
 
-            if fetal_train_loader is not None and u_mix < (eff_real_prob + args.fetal_2d_prob):
+            if us_jepa_loader is not None and ema_model is not None and step >= 200 and u_mix < (eff_real_prob + args.us_jepa_prob):
+                try:
+                    j_us, j_fov, j_vox = next(us_jepa_iter)
+                except StopIteration:
+                    us_jepa_iter = iter(us_jepa_loader)
+                    j_us, j_fov, j_vox = next(us_jepa_iter)
+                j_us = j_us.to(device, non_blocking=True)
+                j_fov = j_fov.to(device, non_blocking=True)
+                j_vox = j_vox.to(device, non_blocking=True)
+                # Random 3D chirality flip shared by teacher & student
+                if float(torch.rand(1).item()) < 0.5:
+                    j_us = torch.flip(j_us, dims=[2])
+                    j_fov = torch.flip(j_fov, dims=[2])
+                j_us_s, j_fov_s = _mask_and_perturb_real_us(j_us, j_fov)
+                mod_us_j = torch.ones(j_us.shape[0], dtype=torch.long, device=device)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                    with torch.no_grad():
+                        out_jt = ema_model(j_us, j_fov, j_vox, mod_us_j)
+                    out_js = model_run(j_us_s, j_fov_s, j_vox, mod_us_j)
+                    loss_j, st_j = compute_us_jepa_loss(out_js, out_jt, j_fov, j_fov_s)
+                    loss = args.us_jepa_weight * loss_j
+                (loss / float(args.grad_accum)).backward()
+                step_stats["loss"] = step_stats.get("loss", 0.0) + float(loss.detach().item()) / float(args.grad_accum)
+                step_stats["l_kd"] = step_stats.get("l_kd", 0.0) + st_j["l_jepa"] / float(args.grad_accum)
+                continue
+
+            if fetal_train_loader is not None and u_mix < (eff_real_prob + args.us_jepa_prob + args.fetal_2d_prob):
                 try:
                     f_img, f_br, f_lv, f_vox = next(fetal_train_iter)
                 except StopIteration:
@@ -840,17 +1016,33 @@ def main() -> None:
                     step_stats[k] = step_stats.get(k, 0.0) + v / float(args.grad_accum)
                 continue
 
-            try:
-                mri, ac, vent, anc, vox, _vols, _v3w = next(train_iter)
-            except StopIteration:
-                train_iter = iter(train_loader)
-                mri, ac, vent, anc, vox, _vols, _v3w = next(train_iter)
-
-            mri = mri.to(device, non_blocking=True)
-            ac = ac.to(device, non_blocking=True)
-            vent = vent.to(device, non_blocking=True)
-            anc = anc.to(device, non_blocking=True)
-            vox = vox.to(device, non_blocking=True)
+            use_ct_batch = ct_train_loader is not None and float(torch.rand(1).item()) < args.ct_prob
+            if use_ct_batch:
+                try:
+                    mri, skull_hu, ac, vent, anc, vox = next(ct_train_iter)
+                except StopIteration:
+                    ct_train_iter = iter(ct_train_loader)
+                    mri, skull_hu, ac, vent, anc, vox = next(ct_train_iter)
+                mri = mri.to(device, non_blocking=True)
+                skull_hu = skull_hu.to(device, non_blocking=True)
+                ac = ac.to(device, non_blocking=True)
+                vent = vent.to(device, non_blocking=True)
+                anc = anc.to(device, non_blocking=True)
+                vox = vox.to(device, non_blocking=True)
+                base_mod_id = 2  # Real Brain CT modality!
+            else:
+                try:
+                    mri, ac, vent, anc, vox, _vols, _v3w = next(train_iter)
+                except StopIteration:
+                    train_iter = iter(train_loader)
+                    mri, ac, vent, anc, vox, _vols, _v3w = next(train_iter)
+                mri = mri.to(device, non_blocking=True)
+                skull_hu = None
+                ac = ac.to(device, non_blocking=True)
+                vent = vent.to(device, non_blocking=True)
+                anc = anc.to(device, non_blocking=True)
+                vox = vox.to(device, non_blocking=True)
+                base_mod_id = 0  # MRI modality
             B = mri.shape[0]
 
             aug = apply_procedural_pathology_batch(
@@ -864,20 +1056,26 @@ def main() -> None:
                 p_cavity=args.p_cavity,
                 max_rot_deg=args.max_rot_deg,
                 max_shift_frac=args.max_shift_frac,
+                zoom_range=(0.78, 1.24) if args.wide_zoom else (0.92, 1.08),
+                skull_hu=skull_hu,
             )
 
             mri_aug = aug["mri"]
-            if torch.rand(1).item() < 0.35:
+            if base_mod_id == 0 and torch.rand(1).item() < 0.35:
                 gamma = torch.empty(B, 1, 1, 1, 1, device=device).uniform_(0.6, 1.7)
                 mri_aug = mri_aug.clamp(0.0, 1.0).pow(gamma)
                 if torch.rand(1).item() < 0.25:
                     mri_aug = (1.0 - mri_aug) * (aug["acoustic_seg"] > 0).unsqueeze(1).float()
+            elif base_mod_id == 2 and torch.rand(1).item() < 0.40:
+                # Realistic CT window/level jitter (preserving dark CSF vs parenchyma & bright skull!)
+                ct_g = torch.empty(B, 1, 1, 1, 1, device=device).uniform_(0.80, 1.25)
+                mri_aug = mri_aug.clamp(0.0, 1.0).pow(ct_g)
 
             mri_only = float(torch.rand(1).item()) < args.p_mri_only
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
                 if mri_only:
                     fov = torch.ones_like(mri_aug)
-                    mod_id = torch.zeros(B, dtype=torch.long, device=device)
+                    mod_id = torch.full((B,), base_mod_id, dtype=torch.long, device=device)
                     out = model_run(mri_aug, fov, aug["voxel_mm"], mod_id)
                     loss, st = compute_ultraoink_loss(
                         out,
@@ -891,7 +1089,7 @@ def main() -> None:
                     )
                 else:
                     fov_mri = torch.ones_like(mri_aug)
-                    mod_mri = torch.zeros(B, dtype=torch.long, device=device)
+                    mod_mri = torch.full((B,), base_mod_id, dtype=torch.long, device=device)
                     if eff_w_distill > 0.0:
                         out_mri = model_run(mri_aug, fov_mri, aug["voxel_mm"], mod_mri)
                         loss_mri, _ = compute_ultraoink_loss(
@@ -915,6 +1113,9 @@ def main() -> None:
                         aug["voxel_mm"],
                         p_sparse_sweep=args.p_sparse_sweep,
                         p_single_plane=args.p_single_plane,
+                        p_craniotomy_window=args.p_craniotomy,
+                        skull_hu=aug.get("skull_hu"),
+                        clinical_low_cnr=args.clinical_low_cnr,
                     )
                     # Optional local probe-centered FOV cropping (note: disable spatial KD on cropped samples!)
                     if args.p_local_crop > 0.0 and float(torch.rand(1).item()) < args.p_local_crop:
@@ -960,6 +1161,8 @@ def main() -> None:
                         anchors=anc_in,
                         mri_teacher_feat=kd_feat_use,
                         in_box_volumes_ml=in_box_vols,
+                        w_full_seg=args.w_full_seg,
+                        w_vis_seg=args.w_vis_seg,
                         w_distill=eff_w_distill,
                         v3_boost=args.v3_boost,
                     )
@@ -1036,8 +1239,11 @@ def main() -> None:
                 has_clinical_val = True
                 rv = ev["real_us_val"]["volumes"]["total"]
                 rv3 = ev["real_us_val"]["volumes"]["v3"]
-                rd = ev["real_us_val"].get("vis_fov_dice", {}).get("mean4", 0.0)
-                real_str = f" | REAL-US val: visD4={rd:.3f} tot_r={rv['pearson_r']:.3f} MAE={rv['mae_ml']:.1f}mL v3_r={rv3['pearson_r']:.3f}"
+                rd = ev["real_us_val"].get("vis_fov_dice", {}).get("fg", 0.0)
+                rd = 0.0 if (rd is None or math.isnan(float(rd))) else float(rd)
+                rc = ev["real_us_val"].get("vis_fov_dice", {}).get("mean_present", 0.0)
+                rc = 0.0 if (rc is None or math.isnan(float(rc))) else float(rc)
+                real_str = f" | REAL-US val: inFovFG={rd:.3f} Cls={rc:.3f} tot_r={rv['pearson_r']:.3f} MAE={rv['mae_ml']:.1f}mL v3_r={rv3['pearson_r']:.3f}"
                 real_sub = rd + 0.50 * rv["pearson_r"] + 0.35 * rv3["pearson_r"] - 0.025 * min(rv["mae_ml"], 40.0)
                 clin_score = 0.45 * score + 0.55 * real_sub
             if "fetal_2d_val" in ev and ev["fetal_2d_val"].get("n_scans", 0) > 0:

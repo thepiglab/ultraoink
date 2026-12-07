@@ -49,6 +49,8 @@ def apply_procedural_pathology_batch(
     p_cavity: float = 0.25,
     max_rot_deg: float = 24.0,
     max_shift_frac: float = 0.14,
+    zoom_range: tuple[float, float] = (0.92, 1.08),
+    skull_hu: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     """Apply fast batched GPU 3D anatomical & pathology augmentations.
 
@@ -70,10 +72,14 @@ def apply_procedural_pathology_batch(
             acoustic_seg = acoustic_seg.clone()
             vent_seg = vent_seg.clone()
             anchors = anchors.clone()
+            if skull_hu is not None:
+                skull_hu = skull_hu.clone()
             for b in torch.where(do_flip)[0].tolist():
                 # In RAS+ canonical orientation, axis D (dim 0 of spatial D,H,W) is Left->Right!
                 mri[b] = torch.flip(mri[b], dims=[1])
                 anchors[b] = torch.flip(anchors[b], dims=[1])
+                if skull_hu is not None:
+                    skull_hu[b] = torch.flip(skull_hu[b], dims=[1])
                 v = torch.flip(vent_seg[b], dims=[0])
                 v_swapped = v.clone()
                 v_swapped[v == 1] = 2
@@ -111,8 +117,9 @@ def apply_procedural_pathology_batch(
     R[:, 2, 1] = sx * cy
     R[:, 2, 2] = cx * cy
 
-    # Subtle random zoom [0.92, 1.08] -> update physical voxel_mm accordingly!
-    zoom_factor = 0.92 + 0.16 * torch.rand(B, device=device)
+    # Random isotropic zoom (wider range in v0.7 kills canonical head-size/center shortcuts!)
+    z_lo, z_hi = float(zoom_range[0]), float(zoom_range[1])
+    zoom_factor = z_lo + (z_hi - z_lo) * torch.rand(B, device=device)
     voxel_mm_out = voxel_mm * zoom_factor
     R = R * zoom_factor.view(B, 1, 1)
 
@@ -181,8 +188,13 @@ def apply_procedural_pathology_batch(
         disp = _smooth_field_3d(disp, sigma_vox=2.5)
         grid = grid + disp.permute(0, 2, 3, 4, 1)
 
-    # Apply warp simultaneously to MRI (bilinear), labels (nearest), and anchors (nearest)
+    # Apply warp simultaneously to MRI (bilinear), optional skull_hu (bilinear), labels (nearest), and anchors (nearest)
     mri_w = F.grid_sample(mri, grid, mode="bilinear", padding_mode="zeros", align_corners=True)
+    skull_w = (
+        F.grid_sample(skull_hu, grid, mode="bilinear", padding_mode="zeros", align_corners=True)
+        if skull_hu is not None
+        else None
+    )
     acoustic_w = F.grid_sample(
         acoustic_seg.unsqueeze(1).float(), grid, mode="nearest", padding_mode="zeros", align_corners=True
     ).squeeze(1).long()
@@ -290,7 +302,7 @@ def apply_procedural_pathology_batch(
             spans = (hi[has_col] - lo[has_col] + 1.0) * voxel_mm_out[b]
             v3_width_mm[b] = torch.quantile(spans, 0.95) if spans.numel() > 1 else spans.max()
 
-    return {
+    out = {
         "mri": mri_w,
         "acoustic_seg": acoustic_w,
         "vent_seg": vent_w,
@@ -300,6 +312,9 @@ def apply_procedural_pathology_batch(
         "volumes_ml": volumes_ml,
         "v3_width_mm": v3_width_mm,
     }
+    if skull_w is not None:
+        out["skull_hu"] = skull_w
+    return out
 
 
 @torch.no_grad()

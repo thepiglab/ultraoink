@@ -123,6 +123,8 @@ def simulate_ultrasound_batch(
     p_sparse_sweep: float = 0.25,
     p_single_plane: float = 0.0,
     p_craniotomy_window: float = 0.40,
+    skull_hu: torch.Tensor | None = None,
+    clinical_low_cnr: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Render physically calibrated 3D B-mode ultrasound volumes from canonical 3D brain MRIs.
 
@@ -173,11 +175,14 @@ def simulate_ultrasound_batch(
 
     s_lut = (base_s * (0.75 + 0.50 * torch.rand(B, n_cls, device=device))).clamp(0.0, 1.25)
     s_lut[:, 0] = 0.008 + 0.020 * torch.rand(B, device=device)
-    # Ventricular CSF: genuinely anechoic most of the time, with realistic low-CNR clinical clutter (p=0.25)
+    # Ventricular CSF: genuinely anechoic in clean scans, PLUS realistic low-CNR clinical clutter
+    # (in clinical_low_cnr v0.7 mode, 60% of scans match real RESECT/TCS bg-csf in [0.06, 0.22]!)
     s_lut[:, 1:5] = 0.004 + 0.035 * torch.rand(B, 4, device=device)
-    low_cnr = torch.rand(B, device=device) < 0.25
+    p_low_cnr = 0.60 if clinical_low_cnr else 0.25
+    low_cnr = torch.rand(B, device=device) < p_low_cnr
     if low_cnr.any():
-        haze = torch.empty(int(low_cnr.sum().item()), 4, device=device).uniform_(0.05, 0.16)
+        hi_haze = 0.28 if clinical_low_cnr else 0.16
+        haze = torch.empty(int(low_cnr.sum().item()), 4, device=device).uniform_(0.05, hi_haze)
         s_lut[low_cnr, 1:5] = s_lut[low_cnr, 1:5] + haze
     s_lut[:, 12] = 0.005 + 0.045 * torch.rand(B, device=device)
 
@@ -211,11 +216,41 @@ def simulate_ultrasound_batch(
     A_vol = torch.gather(a_lut, 1, seg_flat).view(B, 1, D, H, W)
     S_vol = torch.gather(s_lut, 1, seg_flat).view(B, 1, D, H, W)
 
-    # Inject fine parenchymal/sulcal MRI texture into acoustic impedance & scatter (without touching CSF lumen!)
+    # Real patient CT skull bone HU modulation (when paired CT skull_hu [B,1,D,H,W] in [0,1] is available!):
+    # Thin squamous temporal bone (low HU/thin) transmits cleanly while thick parietal/frontal bone attenuates!
+    if skull_hu is not None:
+        sh = skull_hu.float().clamp(0.0, 1.0)
+        bone_m = (sh > 0.08).float()
+        # Scale bone impedance & attenuation directly with real physical CT bone density!
+        Z_bone = 1.49 + bone_m * (1.2 + 2.6 * sh)
+        A_bone = 0.35 + bone_m * (2.5 * sh)
+        Z_vol = torch.where(sh > 0.08, Z_bone, Z_vol)
+        A_vol = torch.where(sh > 0.08, A_bone, A_vol)
+
+    # Inject fine parenchymal/sulcal MRI/CT texture into acoustic impedance & scatter (without touching CSF lumen!)
     is_parenchyma = ((acoustic_seg >= 6) & (acoustic_seg <= 10)).unsqueeze(1).float()
     mri_centered = (mri - 0.5) * is_parenchyma
     Z_vol = Z_vol + 0.055 * mri_centered
     S_vol = (S_vol + 0.22 * mri_centered.abs()).clamp(0.0, 1.6)
+
+    # v0.7 Real-US Clinical Realism: (1) bright intraventricular ependymal walls & choroid plexus glare,
+    # and (2) random hyperechoic parenchymal tumor/edema blobs (matching surgical & emergency US!).
+    if clinical_low_cnr:
+        vent_bin = ((acoustic_seg >= 1) & (acoustic_seg <= 4)).unsqueeze(1).float()
+        # Bright specular ependymal boundary lining ventricles (real US walls!)
+        vent_dil = F.max_pool3d(vent_bin, kernel_size=3, stride=1, padding=1)
+        wall = (vent_dil - vent_bin).clamp(0.0, 1.0)
+        wall_boost = (0.15 + 0.45 * torch.rand(B, 1, 1, 1, 1, device=device)) * wall
+        S_vol = (S_vol + wall_boost).clamp(0.0, 1.8)
+        Z_vol = Z_vol + 0.14 * wall
+        # Random hyperechoic parenchymal tumor/edema/gliosis blobs adjacent to ventricles (p=0.45)
+        do_blob = torch.rand(B, device=device) < 0.45
+        if do_blob.any():
+            noise_lo = torch.randn(B, 1, 6, 6, 6, device=device)
+            blob_3d = F.interpolate(noise_lo, size=(D, H, W), mode="trilinear", align_corners=False)
+            blob_pos = F.relu(blob_3d - 0.85) * is_parenchyma
+            blob_pos = torch.where(do_blob.view(B, 1, 1, 1, 1), blob_pos, torch.zeros_like(blob_pos))
+            S_vol = (S_vol + 0.55 * blob_pos).clamp(0.0, 1.9)
 
     # 2. Sample virtual probe origin p0, aim axis, sector half-angles, max depth, and frequency
     p0 = torch.zeros(B, 3, device=device)

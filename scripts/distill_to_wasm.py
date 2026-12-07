@@ -265,6 +265,11 @@ def main() -> None:
     ap.add_argument("--blocks", default="2,2,2,2")
     ap.add_argument("--bottleneck-layers", type=int, default=4)
     ap.add_argument("--fast-level0", action="store_true", help="Depthwise-separable Level-0 convs (cuts 3D MACs ~3x for fast CPU-WASM!)")
+    ap.add_argument("--coord-free-local", action="store_true", help="v0.7: multi-scale local contrast stem (no box-center shortcut!)")
+    ap.add_argument("--clinical-low-cnr", action="store_true", help="v0.7: clinical low-CNR simulator")
+    ap.add_argument("--real-aligned-only", action="store_true", help="v0.7: supervise real 3D US only on polarity-QC'd aligned scans")
+    ap.add_argument("--w-full-seg", type=float, default=1.0)
+    ap.add_argument("--w-vis-seg", type=float, default=0.35)
     ap.add_argument("--deep-supervision", action="store_true")
     ap.add_argument("--fourier-pos", action="store_true")
     # Distillation & optimization
@@ -319,6 +324,7 @@ def main() -> None:
         use_deep_supervision=args.deep_supervision,
         use_fourier_pos=args.fourier_pos,
         fast_level0=args.fast_level0,
+        coord_free_local=args.coord_free_local,
     )
     student = UltraOink3D(s_cfg).to(device)
     ema_student = copy.deepcopy(student).eval()
@@ -345,14 +351,15 @@ def main() -> None:
 
     real_train_loader, real_train_iter = None, None
     if args.real_train_prob > 0.0 and args.real_us_dir and args.real_us_manifest:
-        rt_recs = load_split_manifest(Path(args.real_us_manifest), split="train")
+        rt_all = load_split_manifest(Path(args.real_us_manifest), split="train")
+        rt_recs = [r for r in rt_all if r.get("voxel_aligned", False)] if args.real_aligned_only else rt_all
         if len(rt_recs) >= args.batch_size:
             real_train_loader = DataLoader(
                 RealPairedUSDataset(Path(args.real_us_dir), rt_recs),
                 batch_size=args.batch_size, shuffle=True, drop_last=True,
             )
             real_train_iter = iter(real_train_loader)
-            print(f"[{args.run_name}] Clean->Noisy real 3D US distillation: train={len(rt_recs)} scans (val/locked_test excluded)")
+            print(f"[{args.run_name}] Clean->Noisy real 3D US distillation: train={len(rt_recs)}/{len(rt_all)} (aligned_only={args.real_aligned_only})")
 
     fetal_train_loader, fetal_train_iter = None, None
     if args.fetal_2d_prob > 0.0 and args.fetal_2d_dir and args.fetal_2d_manifest:
@@ -545,7 +552,8 @@ def main() -> None:
                     loss = (1.0 - args.soft_w) * l_hard + args.soft_w * l_soft
             else:
                 sim = simulate_ultrasound_batch(
-                    mri_clean, aug["acoustic_seg"], vox_t, p_sparse_sweep=0.25, p_single_plane=args.p_single_plane
+                    mri_clean, aug["acoustic_seg"], vox_t, p_sparse_sweep=0.25, p_single_plane=args.p_single_plane,
+                    clinical_low_cnr=args.clinical_low_cnr,
                 )
                 with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
                     # Teacher sees clean 96^3 simulated US AND we also get student MRI BrainID anchor!
@@ -572,7 +580,9 @@ def main() -> None:
                     out_s = student(us_s, fov_s, vox_s, mod_us)
                     l_hard, _ = compute_ultraoink_loss(
                         out_s, vent_s, vis_s, vols_gt, v3w_gt, anchors=anc_s,
-                        mri_teacher_feat=out_s_mri["brainid_feat"].detach(), w_distill=0.60, v3_boost=args.v3_boost,
+                        mri_teacher_feat=out_s_mri["brainid_feat"].detach(),
+                        w_full_seg=args.w_full_seg, w_vis_seg=args.w_vis_seg,
+                        w_distill=0.60, v3_boost=args.v3_boost,
                     )
                     l_soft = compute_bucket_kd_loss(out_s, t_full_s, t_vis_s, t_lm, t_lv, t_v3w, vent_s, temp=args.temp, v3_boost=args.v3_boost)
                     loss = (1.0 - args.soft_w) * l_hard + args.soft_w * l_soft + 0.25 * l_mri
@@ -627,8 +637,9 @@ def main() -> None:
                 has_clin = True
                 rv = ev["real_us_val"]["volumes"]["total"]
                 rv3 = ev["real_us_val"]["volumes"]["v3"]
-                rd = ev["real_us_val"].get("vis_fov_dice", {}).get("mean4", 0.0)
-                rstr += f" | REAL-US val: visD4={rd:.3f} tot_r={rv['pearson_r']:.3f} MAE={rv['mae_ml']:.1f}mL v3_r={rv3['pearson_r']:.3f}"
+                rd = ev["real_us_val"].get("vis_fov_dice", {}).get("fg", 0.0)
+                rd = 0.0 if (rd is None or math.isnan(float(rd))) else float(rd)
+                rstr += f" | REAL-US val: inFovFG={rd:.3f} tot_r={rv['pearson_r']:.3f} MAE={rv['mae_ml']:.1f}mL v3_r={rv3['pearson_r']:.3f}"
                 real_sub = rd + 0.50 * rv["pearson_r"] + 0.35 * rv3["pearson_r"] - 0.025 * min(rv["mae_ml"], 40.0)
                 clin_score = 0.45 * score + 0.55 * real_sub
             if "fetal_2d_val" in ev and ev["fetal_2d_val"].get("n_scans", 0) > 0:

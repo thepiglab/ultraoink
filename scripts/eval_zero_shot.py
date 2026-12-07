@@ -15,7 +15,11 @@ import numpy as np
 import torch
 
 from ultraoink.data.splits import load_split_manifest
-from ultraoink.eval.metrics import compute_dice_per_class, summarize_volume_predictions
+from ultraoink.eval.metrics import (
+    compute_dice_per_class,
+    compute_honest_infov_dice,
+    summarize_volume_predictions,
+)
 from ultraoink.models.ultraoink3d import UltraOink3D, UltraOinkConfig
 
 
@@ -36,7 +40,7 @@ def eval_ckpt_on_real_us(
     model.eval()
 
     recs = load_split_manifest(real_manifest, split=split, allow_locked_test=allow_locked_test)
-    tvs, pvs, seg_pvs, lms, lvs, tws, pws, dices, vis_dices = [], [], [], [], [], [], [], [], []
+    tvs, pvs, seg_pvs, lms, lvs, tws, pws, dices, vis_dices, vis_head_dices = [], [], [], [], [], [], [], [], [], []
     per_case = []
 
     for r in recs:
@@ -49,6 +53,7 @@ def eval_ckpt_on_real_us(
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
             out = model(us, fov, vox, mod_us)
             probs = torch.softmax(out["full_logits"].float(), dim=1)
+            vis_probs = torch.softmax(out["vis_logits"].float(), dim=1)
             pred_vol = out["pred_vol_ml"].float()
             seg_vol = out["seg_vol_ml"].float()
             log_m = out["log_vol_mean"].float()
@@ -58,11 +63,15 @@ def eval_ckpt_on_real_us(
             if tta_flip:
                 # Exact L/R anatomical mirror TTA (swapping LV-L <-> LV-R channels!)
                 out_f = model(torch.flip(us, dims=[2]), torch.flip(fov, dims=[2]), vox, mod_us)
-                pf = torch.flip(torch.softmax(out_f["full_logits"].float(), dim=1), dims=[2])
-                pf_swap = pf.clone()
-                pf_swap[:, 1] = pf[:, 2]
-                pf_swap[:, 2] = pf[:, 1]
-                probs = 0.5 * (probs + pf_swap)
+                for p_cur, key in ((probs, "full_logits"), (vis_probs, "vis_logits")):
+                    pf = torch.flip(torch.softmax(out_f[key].float(), dim=1), dims=[2])
+                    pf_swap = pf.clone()
+                    pf_swap[:, 1] = pf[:, 2]
+                    pf_swap[:, 2] = pf[:, 1]
+                    if key == "full_logits":
+                        probs = 0.5 * (probs + pf_swap)
+                    else:
+                        vis_probs = 0.5 * (vis_probs + pf_swap)
 
                 pv_f = out_f["pred_vol_ml"].float().clone()
                 pv_f[:, [0, 1]] = pv_f[:, [1, 0]]
@@ -83,14 +92,16 @@ def eval_ckpt_on_real_us(
                 v3w = 0.5 * (v3w + out_f["v3_width_mm"].float())
 
         pred_cls = probs[0].argmax(dim=0).cpu().numpy()
+        vis_cls = vis_probs[0].argmax(dim=0).cpu().numpy()
         true_cls = z["vent_seg"]
         d_full = compute_dice_per_class(pred_cls, true_cls)
         dices.append(d_full)
 
-        # Also score strictly inside the real ultrasound FOV
-        in_fov = z["fov_mask"] > 0.5
-        d_vis = compute_dice_per_class(np.where(in_fov, pred_cls, 0), np.where(in_fov, true_cls, 0))
+        # Honest non-empty Dice strictly inside the real ultrasound FOV (no empty-empty 1.0 inflation!)
+        d_vis = compute_honest_infov_dice(pred_cls, true_cls, z["fov_mask"])
+        d_vh = compute_honest_infov_dice(vis_cls, true_cls, z["fov_mask"])
         vis_dices.append(d_vis)
+        vis_head_dices.append(d_vh)
 
         tv = z["volumes_ml"].astype(np.float32)
         pv = pred_vol[0].cpu().numpy()
@@ -113,7 +124,10 @@ def eval_ckpt_on_real_us(
                 "true_v3_ml": float(tv[2]),
                 "pred_v3_ml": float(pv[2]),
                 "dice_mean4": float(d_full["mean4"]),
-                "dice_vis_mean4": float(d_vis["mean4"]),
+                "dice_fg": float(d_full["fg"]),
+                "dice_vis_present": float(d_vis["mean_present"]),
+                "dice_vis_fg": float(d_vis["fg"]),
+                "dice_vis_head_fg": float(d_vh["fg"]),
             }
         )
 
@@ -129,9 +143,18 @@ def eval_ckpt_on_real_us(
     summary["seg_integrated_volumes"] = summarize_volume_predictions(
         np.stack(tvs), np.stack(seg_pvs)
     )["volumes"]
-    summary["vis_fov_dice"] = {
-        k: float(np.mean([r[k] for r in vis_dices])) for k in ("lv_left", "lv_right", "v3", "v4", "mean4")
-    }
+
+    def _agg_honest(recs_list: list[dict[str, float]]) -> dict[str, float]:
+        agg: dict[str, float] = {}
+        for k in ("lv_left", "lv_right", "v3", "v4", "mean_present", "fg"):
+            vals = [r[k] for r in recs_list if k in r and not np.isnan(r[k])]
+            agg[k] = float(np.mean(vals)) if vals else float("nan")
+            agg[f"n_{k}"] = int(len(vals))
+        agg["mean4"] = agg["mean_present"]
+        return agg
+
+    summary["vis_fov_dice"] = _agg_honest(vis_dices)
+    summary["vis_head_fov_dice"] = _agg_honest(vis_head_dices)
     summary["n_params"] = model.count_parameters()
     summary["step"] = int(ckpt.get("step", 0))
     summary["per_case"] = per_case
@@ -170,10 +193,11 @@ def main() -> None:
         vt = res["volumes"]["total"]
         v3 = res["volumes"]["v3"]
         print(
-            f"{run_dir.name:26s} ({res['n_params']/1e6:5.1f}M) | "
-            f"RealUS D4={res['dice']['mean4']:.4f} VisD4={res['vis_fov_dice']['mean4']:.4f} | "
-            f"Tot r={vt['pearson_r']:.3f} ICC={vt['icc']:.3f} MAE={vt['mae_ml']:.2f}mL | "
-            f"V3 r={v3['pearson_r']:.3f} MAE={v3['mae_ml']:.2f}mL"
+            f"{run_dir.name:28s} ({res['n_params']/1e6:5.1f}M) | "
+            f"Full D4={res['dice']['mean4']:.3f} FG={res['dice']['fg']:.3f} | "
+            f"HonestInFOV FG={res['vis_fov_dice']['fg']:.3f} VisHd={res['vis_head_fov_dice']['fg']:.3f} Cls={res['vis_fov_dice']['mean_present']:.3f} | "
+            f"Tot r={vt['pearson_r']:+.3f} rho={vt['spearman_r']:+.3f} MAE={vt['mae_ml']:.2f}mL Med={vt['median_ae_ml']:.2f} HydroAUC={vt.get('hydrocephalus_auroc_35ml', float('nan')):.3f} | "
+            f"V3 r={v3['pearson_r']:+.3f} MAE={v3['mae_ml']:.2f}mL"
         )
 
     out_p = Path(args.out)

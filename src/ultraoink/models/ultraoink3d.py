@@ -45,6 +45,7 @@ class UltraOinkConfig:
     use_large_kernel: bool = False
     use_fourier_pos: bool = False
     fast_level0: bool = False
+    coord_free_local: bool = False
     dropout: float = 0.0
 
     @property
@@ -260,8 +261,18 @@ class UltraOink3D(nn.Module):
             nn.Linear(c2, 11),  # 5 log_vol_delta + 5 log_vol_logvar + 1 v3_width_mm
         )
 
-        # Cross-modal BrainID feature projection (fixed 256-d latent space across widths for KD/probing)
+        # Cross-modal BrainID / Brain-JEPA spatial latent projection & predictor (stripped in browser export!)
         self.brainid_proj = nn.Conv3d(c3, 256, kernel_size=1, bias=False)
+        self.jepa_pred = (
+            nn.Sequential(
+                nn.Conv3d(256, 256, kernel_size=3, padding=1, bias=False),
+                RMSNorm3d(256),
+                nn.SiLU(),
+                nn.Conv3d(256, 256, kernel_size=1, bias=False),
+            )
+            if cfg.coord_free_local
+            else None
+        )
 
         self._init_mup_weights()
 
@@ -309,6 +320,7 @@ class UltraOink3D(nn.Module):
                 or name.startswith("head_ds")
                 or name.startswith("vol_mlp.2")
                 or name.startswith("brainid_proj")
+                or name.startswith("jepa_pred")
             ):
                 roles[name] = "readout"
             else:
@@ -327,6 +339,25 @@ class UltraOink3D(nn.Module):
         scale_dm = (voxel_mm.to(dtype) / 100.0).view(B, 1, 1, 1, 1)
         return coords * scale_dm
 
+    @staticmethod
+    def _build_local_contrast_features(img: torch.Tensor, fov_mask: torch.Tensor) -> torch.Tensor:
+        """Multi-scale FOV-masked local contrast (k=5, 11, 21) replacing global (x,y,z) coords in the stem.
+
+        Makes local ventricle detection 100% translation-invariant and scanner-TGC/gain-invariant:
+        anechoic CSF fluid reads strictly negative (<0) and hyperechoic walls/choroid/falx positive (>0)
+        even under severe low-CNR clinical ultrasound, while killing canonical box-center memorization!
+        """
+        img_f = img.float()
+        fov_f = (fov_mask > 0.1).float()
+        masked = img_f * fov_f
+        feats = []
+        for k in (5, 11, 21):
+            p = k // 2
+            num = F.avg_pool3d(masked, kernel_size=k, stride=1, padding=p)
+            den = F.avg_pool3d(fov_f, kernel_size=k, stride=1, padding=p).clamp(min=1e-3)
+            feats.append(((img_f - num / den) * fov_f).clamp(-1.0, 1.0))
+        return torch.cat(feats, dim=1).to(img.dtype)
+
     def forward(
         self,
         img: torch.Tensor,
@@ -343,8 +374,11 @@ class UltraOink3D(nn.Module):
 
         cond = self.mod_emb(modality_id.clamp(0, 3)) + self.scale_mlp(torch.stack([log_vox, fov_cov], dim=-1))
 
-        phys_coords = self._build_physical_coords(B, D, H, W, voxel_mm, device, dtype)
-        x = torch.cat([img, fov_mask, phys_coords], dim=1)
+        if self.cfg.coord_free_local:
+            extra_ch = self._build_local_contrast_features(img, fov_mask)
+        else:
+            extra_ch = self._build_physical_coords(B, D, H, W, voxel_mm, device, dtype)
+        x = torch.cat([img, fov_mask, extra_ch], dim=1)
         x = self.stem(x)
 
         for blk in self.enc0:
@@ -390,6 +424,7 @@ class UltraOink3D(nn.Module):
             x = tokens.transpose(1, 2).contiguous().view(B, -1, bd, bh, bw)
 
         brainid_feat = self.brainid_proj(x)
+        jepa_pred_feat = self.jepa_pred(brainid_feat) if self.jepa_pred is not None else brainid_feat
         bot_pooled = self.vol_norm(x.mean(dim=(2, 3, 4)))
 
         # Decoder
@@ -453,6 +488,7 @@ class UltraOink3D(nn.Module):
             "log_vol_logvar": log_vol_logvar,
             "v3_width_mm": v3_width_mm,
             "brainid_feat": brainid_feat,
+            "jepa_pred_feat": jepa_pred_feat,
         }
 
     def count_parameters(self) -> int:

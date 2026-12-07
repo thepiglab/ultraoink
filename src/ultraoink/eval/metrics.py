@@ -20,20 +20,89 @@ VOL_NAMES = ("lv_left", "lv_right", "v3", "v4", "total")
 
 
 def compute_dice_per_class(pred_cls: np.ndarray, true_cls: np.ndarray) -> dict[str, float]:
-    out = {}
-    vals = []
+    """Compute per-class 3D Dice plus foreground union Dice.
+
+    IMPORTANT: Never returns 1.0 for empty-empty classes when ground truth is absent;
+    classes with 0 GT voxels are returned as `nan` so averages are strictly over
+    anatomically present structures (preventing partial-FOV metric inflation!).
+    """
+    out: dict[str, float] = {}
+    present_vals: list[float] = []
     for idx, name in enumerate(VENT_NAMES, start=1):
         p = pred_cls == idx
         t = true_cls == idx
-        denom = int(p.sum()) + int(t.sum())
-        if denom == 0:
-            d = 1.0
+        t_sum = int(t.sum())
+        p_sum = int(p.sum())
+        if t_sum == 0:
+            out[name] = float("nan")
         else:
-            d = float(2 * np.count_nonzero(p & t)) / float(denom)
-        out[name] = d
-        vals.append(d)
-    out["mean4"] = float(np.mean(vals))
+            d = float(2 * np.count_nonzero(p & t)) / float(p_sum + t_sum)
+            out[name] = d
+            present_vals.append(d)
+    out["mean4"] = float(np.mean(present_vals)) if present_vals else float("nan")
+    pf = pred_cls > 0
+    tf = true_cls > 0
+    tf_sum = int(tf.sum())
+    if tf_sum == 0:
+        out["fg"] = float("nan")
+    else:
+        out["fg"] = float(2 * np.count_nonzero(pf & tf)) / float(int(pf.sum()) + tf_sum)
     return out
+
+
+def compute_honest_infov_dice(
+    pred_cls: np.ndarray,
+    true_cls: np.ndarray,
+    fov_mask: np.ndarray,
+    min_cls_vox: int = 10,
+    min_fg_vox: int = 20,
+) -> dict[str, float]:
+    """Honest non-empty in-FOV segmentation Dice strictly inside the ultrasound cone.
+
+    Excludes absent classes (`t_in < min_cls_vox`) rather than awarding free 1.0 scores.
+    """
+    in_fov = fov_mask > 0.5
+    p_in = np.where(in_fov, pred_cls, 0)
+    t_in = np.where(in_fov, true_cls, 0)
+    out: dict[str, float] = {}
+    present_vals: list[float] = []
+    for idx, name in enumerate(VENT_NAMES, start=1):
+        p = p_in == idx
+        t = t_in == idx
+        t_sum = int(t.sum())
+        if t_sum < min_cls_vox:
+            out[name] = float("nan")
+        else:
+            d = float(2 * np.count_nonzero(p & t)) / float(int(p.sum()) + t_sum)
+            out[name] = d
+            present_vals.append(d)
+    out["mean_present"] = float(np.mean(present_vals)) if present_vals else float("nan")
+    pf = p_in > 0
+    tf = t_in > 0
+    tf_sum = int(tf.sum())
+    if tf_sum < min_fg_vox:
+        out["fg"] = float("nan")
+    else:
+        out["fg"] = float(2 * np.count_nonzero(pf & tf)) / float(int(pf.sum()) + tf_sum)
+    return out
+
+
+def _spearman(a: np.ndarray, b: np.ndarray) -> float:
+    if len(a) < 3:
+        return float("nan")
+    ra = np.argsort(np.argsort(a)).astype(np.float64)
+    rb = np.argsort(np.argsort(b)).astype(np.float64)
+    return _pearson(ra, rb)
+
+
+def _binary_auroc(y_true_bin: np.ndarray, y_score: np.ndarray) -> float:
+    pos = y_score[y_true_bin > 0.5]
+    neg = y_score[y_true_bin <= 0.5]
+    if pos.size == 0 or neg.size == 0:
+        return float("nan")
+    # Mann-Whitney U exact AUROC
+    diff = pos[:, None] - neg[None, :]
+    return float(np.mean((diff > 0).astype(np.float64) + 0.5 * (diff == 0).astype(np.float64)))
 
 
 def _icc_2_1(y_true: np.ndarray, y_pred: np.ndarray) -> float:
@@ -95,6 +164,7 @@ def summarize_volume_predictions(
             "rmse_ml": float(math.sqrt(float(np.mean(diff ** 2)))),
             "mape_pct": mape,
             "pearson_r": _pearson(yt, yp),
+            "spearman_r": _spearman(yt, yp),
             "icc": _icc_2_1(yt, yp),
             "ba_bias_ml": bias,
             "ba_loa_low_ml": bias - 1.96 * sd,
@@ -102,6 +172,9 @@ def summarize_volume_predictions(
             "mean_true_ml": float(np.mean(yt)),
             "mean_pred_ml": float(np.mean(yp)),
         }
+        if name == "total":
+            entry["hydrocephalus_auroc_35ml"] = _binary_auroc(yt >= 35.0, yp)
+            entry["slit_auroc_10ml"] = _binary_auroc(yt <= 10.0, -yp)
 
         if log_means is not None and log_logvars is not None:
             lt = np.log(np.maximum(yt, 0.0) + 0.1)
@@ -124,9 +197,10 @@ def summarize_volume_predictions(
         }
 
     if dice_records:
-        summary["dice"] = {
-            k: float(np.mean([r[k] for r in dice_records]))
-            for k in (*VENT_NAMES, "mean4")
-        }
+        summary["dice"] = {}
+        for k in (*VENT_NAMES, "mean4", "fg"):
+            vals = [r[k] for r in dice_records if k in r and not math.isnan(float(r[k]))]
+            summary["dice"][k] = float(np.mean(vals)) if vals else float("nan")
+            summary["dice"][f"n_{k}"] = int(len(vals))
 
     return summary

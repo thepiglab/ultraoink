@@ -110,6 +110,8 @@ def compute_ultraoink_loss(
                 loss_ds = loss_ds + scale_w * (l_dc + 0.5 * l_ce)
 
     # 2. Visible-only ventricle loss (masked to acoustically illuminated region)
+    # Supervise BOTH `vis_logits` AND `full_logits` strictly inside the ultrasound cone so the
+    # primary segmentation head is razor-sharp on actual ultrasound pixels before extrapolating!
     vis_region = (fov_mask > 0.15)
     vis_target = torch.where(vis_region[:, 0], vent_seg, torch.zeros_like(vent_seg))
     loss_vis_dice = weighted_multiclass_dice_loss(
@@ -118,7 +120,13 @@ def compute_ultraoink_loss(
     loss_vis_ce_vox = F.cross_entropy(out["vis_logits"].float(), vis_target, weight=ce_w, reduction="none")
     vis_denom = vis_region[:, 0].float().sum().clamp(min=1.0)
     loss_vis_ce = (loss_vis_ce_vox * vis_region[:, 0].float()).sum() / vis_denom
-    loss_vis = loss_vis_dice + 0.5 * loss_vis_ce
+    loss_full_in_dice = weighted_multiclass_dice_loss(
+        out["full_logits"], vis_target, class_weights=dice_w_t, mask=vis_region
+    )
+    loss_full_in_ce = (
+        F.cross_entropy(out["full_logits"].float(), vis_target, weight=ce_w, reduction="none") * vis_region[:, 0].float()
+    ).sum() / vis_denom
+    loss_vis = 0.5 * (loss_vis_dice + 0.5 * loss_vis_ce) + 0.5 * (loss_full_in_dice + 0.5 * loss_full_in_ce)
 
     # 3. Auxiliary anatomical anchor loss (Thalami framing V3, BS+CB framing V4, Falx)
     loss_aux = vent_seg.new_zeros((), dtype=torch.float32)
@@ -151,14 +159,28 @@ def compute_ultraoink_loss(
     # 5. 3rd-Ventricle transverse width (mm) loss
     loss_v3_w = F.smooth_l1_loss(out["v3_width_mm"].float(), v3_width_mm.float(), beta=0.5)
 
-    # 6. Cross-modal BrainID feature distillation (US student -> stop-grad MRI teacher)
+    # 6. Cross-modal Spatial Brain-JEPA Latent Alignment (US student -> stop-grad MRI/CT teacher tokens)
+    # Uses `jepa_pred_feat` when available to predict BOTH in-FOV and masked out-of-FOV MRI/CT spatial
+    # bottleneck tokens, plus mild VICReg variance preservation to prevent template collapse!
     loss_distill = vent_seg.new_zeros((), dtype=torch.float32)
     if mri_teacher_feat is not None and w_distill > 0.0:
-        f_stu = out["brainid_feat"].float()
+        f_stu = out.get("jepa_pred_feat", out["brainid_feat"]).float()
         f_tch = mri_teacher_feat.detach().float()
-        cos = 1.0 - F.cosine_similarity(f_stu, f_tch, dim=1).mean()
-        sl1 = F.smooth_l1_loss(F.normalize(f_stu, dim=1), F.normalize(f_tch, dim=1), beta=0.2)
-        loss_distill = cos + sl1
+        f_stu_n = F.normalize(f_stu, dim=1)
+        f_tch_n = F.normalize(f_tch, dim=1)
+        # Split into in-FOV vs out-of-FOV bottleneck regions for genuine masked-latent JEPA prediction!
+        fov_bot = F.interpolate(fov_mask.float(), size=f_stu.shape[2:], mode="area").clamp(0.0, 1.0)
+        cos_map = 1.0 - (f_stu_n * f_tch_n).sum(dim=1, keepdim=True)
+        sl1_map = F.smooth_l1_loss(f_stu_n, f_tch_n, beta=0.2, reduction="none").mean(dim=1, keepdim=True)
+        per_tok = cos_map + sl1_map
+        # Weight visible tokens strongly (pixel grounding) + masked out-of-FOV tokens (anatomical completion)
+        w_tok = 0.6 + 1.4 * fov_bot
+        loss_jepa = (per_tok * w_tok).sum() / w_tok.sum().clamp(min=1.0)
+        # Mild VICReg spatial variance preservation across tokens so latents never collapse to constant mean
+        tok_flat = f_stu.flatten(2)  # [B, C, N]
+        tok_std = torch.sqrt(tok_flat.var(dim=2, unbiased=False) + 1e-4)
+        loss_var = F.relu(0.5 - tok_std).mean()
+        loss_distill = loss_jepa + 0.15 * loss_var
 
     total = (
         w_full_seg * loss_full
@@ -234,3 +256,50 @@ def compute_fetal_2d_lv_loss(
         "l_kd": 0.0,
     }
     return total, stats
+
+
+def compute_us_jepa_loss(
+    out_student: dict[str, torch.Tensor],
+    out_teacher: dict[str, torch.Tensor],
+    fov_clean: torch.Tensor,
+    fov_masked: torch.Tensor,
+    temp: float = 1.5,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Self-supervised US-JEPA (SALT-style) objective on unlabeled real 3D ultrasound.
+
+    Teacher (EMA/clean real US) provides target bottleneck spatial tokens + soft in-FOV probabilities.
+    Student sees cone-masked + gain/speckle-perturbed real US and must:
+      1. Predict teacher's latent tokens in the MASKED-OUT real US region (genuine 3D US-JEPA!)
+      2. Stay pixel-consistent with teacher's soft segmentation inside the SHARED visible FOV!
+    """
+    f_s = F.normalize(out_student.get("jepa_pred_feat", out_student["brainid_feat"]).float(), dim=1)
+    f_t = F.normalize(out_teacher["brainid_feat"].detach().float(), dim=1)
+
+    fov_c_bot = F.interpolate((fov_clean > 0.5).float(), size=f_s.shape[2:], mode="area")
+    fov_m_bot = F.interpolate((fov_masked > 0.5).float(), size=f_s.shape[2:], mode="area")
+    # Focus JEPA prediction on regions visible to teacher (especially newly masked-out cone voxels!)
+    masked_region = (fov_c_bot * (1.0 - fov_m_bot)).clamp(0.0, 1.0)
+    w_bot = 0.25 * fov_c_bot + 1.5 * masked_region
+    cos_err = 1.0 - (f_s * f_t).sum(dim=1, keepdim=True)
+    sl1_err = F.smooth_l1_loss(f_s, f_t, beta=0.2, reduction="none").mean(dim=1, keepdim=True)
+    l_jepa = ((cos_err + sl1_err) * w_bot).sum() / w_bot.sum().clamp(min=1.0)
+
+    # Consistent segmentation inside the shared visible cone (speckle/gain/dropout equivariance)
+    shared = ((fov_clean > 0.5) & (fov_masked > 0.5)).float()  # [B, 1, D, H, W]
+    s_logp = F.log_softmax(out_student["vis_logits"].float() / temp, dim=1)
+    t_prob = F.softmax(out_teacher["vis_logits"].detach().float() / temp, dim=1)
+    kl_map = (t_prob * (torch.log(t_prob.clamp(min=1e-6)) - s_logp)).sum(dim=1, keepdim=True) * (temp * temp)
+    l_cons = (kl_map * shared).sum() / shared.sum().clamp(min=1.0)
+
+    # Volume stability between clean real US and masked/perturbed real US
+    l_vol = F.smooth_l1_loss(
+        out_student["log_vol_mean"].float(), out_teacher["log_vol_mean"].detach().float(), beta=0.15
+    )
+
+    total = l_jepa + 0.35 * l_cons + 0.20 * l_vol
+    return total, {
+        "loss": float(total.detach().item()),
+        "l_jepa": float(l_jepa.detach().item()),
+        "l_cons": float(l_cons.detach().item()),
+        "l_vol": float(l_vol.detach().item()),
+    }

@@ -9,7 +9,8 @@ import torch
 from ultraoink.data.labels import build_acoustic_and_target_maps, compute_exact_volumes_ml
 from ultraoink.data.pathology import apply_local_fov_crop_batch, apply_procedural_pathology_batch
 from ultraoink.data.splits import audit_splits, build_zero_leakage_splits
-from ultraoink.losses.composite import compute_fetal_2d_lv_loss, compute_ultraoink_loss
+from ultraoink.eval.metrics import compute_dice_per_class, compute_honest_infov_dice
+from ultraoink.losses.composite import compute_fetal_2d_lv_loss, compute_ultraoink_loss, compute_us_jepa_loss
 from ultraoink.models.ultraoink3d import UltraOink3D, UltraOinkConfig
 from ultraoink.optim.muon import build_mup_optimizers
 from ultraoink.simulator.physics import simulate_ultrasound_batch
@@ -137,3 +138,43 @@ def test_fetal_2d_lv_loss_and_grad():
     loss, stats = compute_fetal_2d_lv_loss(out, br, lv, slice_z)
     assert torch.isfinite(loss) and stats["loss"] > 0.0
     loss.backward()
+
+
+def test_v07_coord_free_jepa_and_honest_metrics():
+    # 1. Verify honest Dice NEVER inflates empty-empty classes to 1.0!
+    D = 16
+    pred = np.zeros((D, D, D), dtype=np.uint8)
+    gt = np.zeros((D, D, D), dtype=np.uint8)
+    fov = np.zeros((D, D, D), dtype=np.float32)
+    fov[4:12, 4:12, 4:12] = 1.0
+    gt[5:9, 5:9, 5:9] = 1  # only LV-L present inside FOV; LV-R, V3, V4 absent!
+    d_in = compute_honest_infov_dice(pred, gt, fov)
+    assert d_in["lv_left"] == 0.0
+    assert np.isnan(d_in["v3"]) and np.isnan(d_in["v4"])
+    assert d_in["fg"] == 0.0 and d_in["mean_present"] == 0.0
+    d_full = compute_dice_per_class(pred, gt)
+    assert np.isnan(d_full["v3"]) and d_full["mean4"] == 0.0
+
+    # 2. Verify v0.7 coord-free local-contrast stem + Spatial Brain-JEPA + US-JEPA + CT skull_hu!
+    B, G = 2, 32
+    cfg = UltraOinkConfig(
+        base_channels=(8, 16, 32, 32),
+        width_mult=1.0,
+        blocks_per_stage=(1, 1, 1, 1),
+        bottleneck_layers=1,
+        head_dim=16,
+        fast_level0=True,
+        coord_free_local=True,
+    )
+    model = UltraOink3D(cfg)
+    img = torch.rand(B, 1, G, G, G)
+    fov_t = torch.ones(B, 1, G, G, G)
+    fov_m = fov_t.clone()
+    fov_m[:, :, : G // 2] = 0.0
+    vox = torch.full((B,), 2.0)
+    out_t = model(img, fov_t, vox, torch.full((B,), 2, dtype=torch.long))  # CT modality=2!
+    out_s = model(img * fov_m, fov_m, vox, torch.ones(B, dtype=torch.long))
+    assert out_s["jepa_pred_feat"].shape == out_t["brainid_feat"].shape
+    l_jepa, st_j = compute_us_jepa_loss(out_s, out_t, fov_t, fov_m)
+    assert torch.isfinite(l_jepa) and st_j["l_jepa"] >= 0.0
+    l_jepa.backward()
