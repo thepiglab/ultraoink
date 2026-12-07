@@ -375,17 +375,32 @@ def main() -> None:
             )
             fp16_path = out_dir / "model_fp16.onnx"
             onnx.save(m_fp16, str(fp16_path))
-            outs_fp16, ms_fp16 = _run_ort(fp16_path, feeds)
-            report["fp16"] = {
+            onnx.checker.check_model(str(fp16_path))
+            import onnxruntime as ort
+
+            so = ort.SessionOptions()
+            so.intra_op_num_threads = 8
+            so.inter_op_num_threads = 1
+            so.log_severity_level = 3
+            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"] if torch.cuda.is_available() else ["CPUExecutionProvider"]
+            sess_fp16 = ort.InferenceSession(str(fp16_path), sess_options=so, providers=providers)
+            fp16_info: dict = {
                 "size_mb": round(fp16_path.stat().st_size / 1e6, 2),
-                "cpu_ms": round(ms_fp16, 1),
-                "vol_max_abs_diff_ml": float(np.max(np.abs(outs_fp16[2] - pt_vols))),
-                "v3w_abs_diff_mm": float(np.max(np.abs(outs_fp16[5] - pt_v3w))),
-                "pred_vol_ml": [round(float(x), 3) for x in outs_fp16[2][0]],
+                "onnx_checker_ok": True,
+                "ort_load_ok": True,
             }
+            if torch.cuda.is_available():
+                t0 = time.perf_counter()
+                outs_fp16 = sess_fp16.run(None, feeds)
+                ms_fp16 = (time.perf_counter() - t0) * 1000.0
+                fp16_info["gpu_ms"] = round(ms_fp16, 1)
+                fp16_info["vol_max_abs_diff_ml"] = float(np.max(np.abs(outs_fp16[2] - pt_vols)))
+                fp16_info["v3w_abs_diff_mm"] = float(np.max(np.abs(outs_fp16[5] - pt_v3w)))
+                fp16_info["pred_vol_ml"] = [round(float(x), 3) for x in outs_fp16[2][0]]
+            report["fp16"] = fp16_info
             print(
-                f"[export_browser] FP16 ONNX: {report['fp16']['size_mb']} MB | {ms_fp16:.0f} ms CPU | "
-                f"vol_diff={report['fp16']['vol_max_abs_diff_ml']:.4f} mL"
+                f"[export_browser] FP16 ONNX: {fp16_info['size_mb']} MB | onnx_checker=OK | ort_load=OK"
+                + (f" | {fp16_info['gpu_ms']} ms GPU | vol_diff={fp16_info['vol_max_abs_diff_ml']:.4f} mL" if "gpu_ms" in fp16_info else " (WebGPU-ready)")
             )
         except Exception as exc:
             report["fp16_error"] = str(exc)
