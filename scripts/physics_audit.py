@@ -111,6 +111,8 @@ def main() -> None:
                 z["vent_seg"],
             )
             if st:
+                if "vis_mask" in sim:
+                    st["vis_frac"] = float((sim["vis_mask"][0, 0].cpu().numpy() > 0.25).mean())
                 rows.append(st)
         report[f"sim_{wname}"] = _agg(rows)
 

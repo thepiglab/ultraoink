@@ -474,11 +474,13 @@ def main() -> None:
                             aug["vent_seg"],
                             aug["anchors"],
                             aug["voxel_mm"],
+                            vis_mask=sim["vis_mask"],
                             p_crop=1.0,
                         )
-                        us_in, fov_in, vent_in, anc_in, vox_in = (
+                        us_in, fov_in, vis_in, vent_in, anc_in, vox_in = (
                             cr["us_vol"],
                             cr["fov_mask"],
+                            cr["vis_mask"],
                             cr["vent_seg"],
                             cr["anchors"],
                             cr["voxel_mm"],
@@ -486,9 +488,10 @@ def main() -> None:
                         in_box_vols = _compute_in_box_vols(vent_in, vox_in)
                         kd_feat_use = None  # cropped grid doesn't share pixel coordinates with uncropped MRI
                     else:
-                        us_in, fov_in, vent_in, anc_in, vox_in = (
+                        us_in, fov_in, vis_in, vent_in, anc_in, vox_in = (
                             sim["us_vol"],
                             sim["fov_mask"],
+                            sim["vis_mask"],
                             aug["vent_seg"],
                             aug["anchors"],
                             aug["voxel_mm"],
@@ -501,7 +504,7 @@ def main() -> None:
                     loss_us, st = compute_ultraoink_loss(
                         out_us,
                         vent_in,
-                        fov_in,
+                        vis_in,  # supervise visible-only head strictly on acoustically illuminated region
                         aug["volumes_ml"],  # ALWAYS predict true WHOLE-BRAIN MRI volumes!
                         aug["v3_width_mm"],
                         anchors=anc_in,

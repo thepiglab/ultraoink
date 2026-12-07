@@ -75,9 +75,11 @@ def test_physics_simulator_and_model_step_cpu():
     sim = simulate_ultrasound_batch(aug["mri"], aug["acoustic_seg"], aug["voxel_mm"], n_r=32, n_el=24, n_az=24)
     assert sim["us_vol"].shape == (B, 1, D, D, D)
     assert torch.isfinite(sim["us_vol"]).all()
-    assert sim["fov_mask"].max() > 0.5
+    assert sim["fov_mask"].max() == 1.0 and sim["vis_mask"].max() > 0.3
 
-    cr = apply_local_fov_crop_batch(sim["us_vol"], sim["fov_mask"], aug["vent_seg"], aug["anchors"], aug["voxel_mm"], p_crop=1.0)
+    cr = apply_local_fov_crop_batch(
+        sim["us_vol"], sim["fov_mask"], aug["vent_seg"], aug["anchors"], aug["voxel_mm"], vis_mask=sim["vis_mask"], p_crop=1.0
+    )
     assert cr["us_vol"].shape == (B, 1, D, D, D)
     assert (cr["voxel_mm"] < aug["voxel_mm"]).all()
 

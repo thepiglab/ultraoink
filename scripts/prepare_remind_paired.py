@@ -157,6 +157,9 @@ def main() -> None:
         us_norm = _normalize_us(us_raw_iso, fov_mask)
         maps = build_acoustic_and_target_maps(canon_mri["fs_seg"])
         vols = compute_exact_volumes_ml(maps["vent_seg"], vox_mm)
+        if float(vols[4]) < 2.0:
+            print(f"SKIP {us_path.name}: SynthSeg failed / missed ventricles in cropped MRI (tot={float(vols[4]):.2f} mL)")
+            continue
 
         # Compute 3rd ventricle width in canonical RAS space
         v3m = maps["vent_seg"] == 3

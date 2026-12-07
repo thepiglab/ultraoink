@@ -304,6 +304,7 @@ def apply_local_fov_crop_batch(
     vent_seg: torch.Tensor,
     anchors: torch.Tensor,
     voxel_mm: torch.Tensor,
+    vis_mask: torch.Tensor | None = None,
     p_crop: float = 0.35,
     min_frac: float = 0.56,
     max_frac: float = 0.88,
@@ -317,10 +318,12 @@ def apply_local_fov_crop_batch(
     """
     device = us_vol.device
     B, _, D, H, W = us_vol.shape
+    vis_in = vis_mask if vis_mask is not None else fov_mask
     if p_crop <= 0.0:
         return {
             "us_vol": us_vol,
             "fov_mask": fov_mask,
+            "vis_mask": vis_in,
             "vent_seg": vent_seg,
             "anchors": anchors,
             "voxel_mm": voxel_mm,
@@ -331,6 +334,7 @@ def apply_local_fov_crop_batch(
         return {
             "us_vol": us_vol,
             "fov_mask": fov_mask,
+            "vis_mask": vis_in,
             "vent_seg": vent_seg,
             "anchors": anchors,
             "voxel_mm": voxel_mm,
@@ -338,6 +342,7 @@ def apply_local_fov_crop_batch(
 
     us_out = us_vol.clone()
     fov_out = fov_mask.clone()
+    vis_out = vis_in.clone()
     vent_out = vent_seg.clone()
     anc_out = anchors.clone()
     vox_out = voxel_mm.clone()
@@ -364,7 +369,10 @@ def apply_local_fov_crop_batch(
         g = (center_whd.view(1, 1, 1, 3) + frac * base).unsqueeze(0)
 
         us_out[b : b + 1] = F.grid_sample(us_vol[b : b + 1], g, mode="bilinear", padding_mode="zeros", align_corners=True)
-        fov_out[b : b + 1] = F.grid_sample(fov_mask[b : b + 1], g, mode="bilinear", padding_mode="zeros", align_corners=True)
+        fov_out[b : b + 1] = (
+            F.grid_sample(fov_mask[b : b + 1], g, mode="nearest", padding_mode="zeros", align_corners=True) > 0.5
+        ).float()
+        vis_out[b : b + 1] = F.grid_sample(vis_in[b : b + 1], g, mode="bilinear", padding_mode="zeros", align_corners=True)
         vent_out[b : b + 1] = F.grid_sample(
             vent_seg[b : b + 1].unsqueeze(1).float(), g, mode="nearest", padding_mode="zeros", align_corners=True
         ).squeeze(1).long()
@@ -374,6 +382,7 @@ def apply_local_fov_crop_batch(
     return {
         "us_vol": us_out,
         "fov_mask": fov_out,
+        "vis_mask": vis_out,
         "vent_seg": vent_out,
         "anchors": anc_out,
         "voxel_mm": vox_out,
