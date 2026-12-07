@@ -117,17 +117,21 @@ class UltraOinkBrowserExport(nn.Module):
         self.vol_norm = _ExportRMSNorm1D(model.vol_norm.weight, eps=getattr(model.vol_norm, "eps", None) or 1e-6)
         self.vol_mlp = model.vol_mlp
 
-        # Precompute static normalized spatial coordinate templates (no dynamic meshgrid in ONNX!)
+        # Store 1D coordinate ramps (~1 KB instead of 10.6 MB 3D meshgrid!) and broadcast dynamically
         D = self.grid_size
         bd = D // 8
-        self.register_buffer("base_coords_full", self._make_base_coords(D))
-        self.register_buffer("base_coords_bot", self._make_base_coords(bd))
+        c_full = torch.linspace(-0.5 * (D - 1), 0.5 * (D - 1), D, dtype=torch.float32)
+        c_bot = torch.linspace(-0.5 * (bd - 1), 0.5 * (bd - 1), bd, dtype=torch.float32)
+        self.register_buffer("ramp_full", c_full)
+        self.register_buffer("ramp_bot", c_bot)
 
     @staticmethod
-    def _make_base_coords(D: int) -> torch.Tensor:
-        c = torch.linspace(-0.5 * (D - 1), 0.5 * (D - 1), D, dtype=torch.float32)
-        gd, gh, gw = torch.meshgrid(c, c, c, indexing="ij")
-        return torch.stack([gd, gh, gw], dim=0).unsqueeze(0)  # [1, 3, D, D, D]
+    def _expand_coords_1d(ramp: torch.Tensor, B: int) -> torch.Tensor:
+        D = ramp.shape[0]
+        gd = ramp.reshape(1, 1, D, 1, 1).expand(B, 1, D, D, D)
+        gh = ramp.reshape(1, 1, 1, D, 1).expand(B, 1, D, D, D)
+        gw = ramp.reshape(1, 1, 1, 1, D).expand(B, 1, D, D, D)
+        return torch.cat([gd, gh, gw], dim=1)
 
     def forward(
         self,
@@ -145,7 +149,7 @@ class UltraOinkBrowserExport(nn.Module):
         fov_cov = (fov_mask > 0.2).to(img.dtype).mean(dim=(1, 2, 3, 4))
         cond = self.mod_emb(modality_id.clamp(0, 3)) + self.scale_mlp(torch.stack([log_vox, fov_cov], dim=-1))
 
-        phys_coords = self.base_coords_full * (voxel_mm / 100.0).reshape(B, 1, 1, 1, 1)
+        phys_coords = self._expand_coords_1d(self.ramp_full, B) * (voxel_mm / 100.0).reshape(B, 1, 1, 1, 1)
         x = self.stem(torch.cat([img, fov_mask, phys_coords], dim=1))
 
         for blk in self.enc0:
@@ -170,7 +174,7 @@ class UltraOinkBrowserExport(nn.Module):
 
         if len(self.bot_attn) > 0:
             tokens = x.flatten(2).transpose(1, 2)
-            b_coords = self.base_coords_bot * ((voxel_mm * 8.0) / 100.0).reshape(B, 1, 1, 1, 1)
+            b_coords = self._expand_coords_1d(self.ramp_bot, B) * ((voxel_mm * 8.0) / 100.0).reshape(B, 1, 1, 1, 1)
             b_xyz = b_coords.flatten(2).transpose(1, 2)
             if self.cfg.use_fourier_pos:
                 feats = [b_xyz]
@@ -234,10 +238,14 @@ class UltraOinkBrowserExport(nn.Module):
         return full_logits, vis_logits, pred_vol_ml, log_vol_logvar, seg_vols_5, v3_width_mm
 
 
-def _run_ort(onnx_path: Path, feeds: dict[str, np.ndarray]) -> tuple[list[np.ndarray], float]:
+def _run_ort(onnx_path: Path, feeds: dict[str, np.ndarray], num_threads: int = 8) -> tuple[list[np.ndarray], float]:
     import onnxruntime as ort
 
-    sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    so = ort.SessionOptions()
+    so.intra_op_num_threads = num_threads
+    so.inter_op_num_threads = 1
+    so.log_severity_level = 3
+    sess = ort.InferenceSession(str(onnx_path), sess_options=so, providers=["CPUExecutionProvider"])
     t0 = time.perf_counter()
     outs = sess.run(None, feeds)
     dt_ms = (time.perf_counter() - t0) * 1000.0
@@ -340,7 +348,7 @@ def main() -> None:
         f"vol_diff={report['fp32']['vol_max_abs_diff_ml']:.2e} mL | logits_diff={report['fp32']['logits_max_abs_diff']:.2e}"
     )
 
-    # 2. Export FP16 ONNX (WebGPU sweet spot, float32 I/O preserved)
+    # 2. Export FP16 ONNX (WebGPU sweet spot, float32 I/O preserved, exact safe op block list)
     if not args.skip_fp16:
         try:
             import onnx
@@ -350,7 +358,20 @@ def main() -> None:
             m_fp16 = float16.convert_float_to_float16(
                 m_onnx,
                 keep_io_types=True,
-                op_block_list=["Resize", "Softmax", "Log", "Exp", "Softplus", "Tanh"],
+                disable_shape_infer=False,
+                op_block_list=[
+                    "Cast",
+                    "Resize",
+                    "Softmax",
+                    "Log",
+                    "Exp",
+                    "Softplus",
+                    "Tanh",
+                    "Greater",
+                    "Where",
+                    "ReduceMean",
+                    "ReduceSum",
+                ],
             )
             fp16_path = out_dir / "model_fp16.onnx"
             onnx.save(m_fp16, str(fp16_path))
