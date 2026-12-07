@@ -44,8 +44,8 @@ WINDOW_NAMES = ("craniotomy", "transfontanellar", "temporal_tcs", "fetal_thin_sk
 # 5:Choroid/IVH/Mass, 6:Thalami, 7:BS+CB, 8:WM, 9:GM,
 # 10:Falx/Tentorium/Sulcal, 11:Skull, 12:Non-Vent Anechoic Fluid (Cavity/Cyst)
 _NOMINAL_Z = (1.49, 1.49, 1.49, 1.49, 1.49, 1.68, 1.56, 1.60, 1.57, 1.61, 1.82, 5.80, 1.49)
-_NOMINAL_ALPHA = (0.005, 0.002, 0.002, 0.002, 0.002, 0.45, 0.56, 0.66, 0.60, 0.54, 0.42, 12.0, 0.003)
-_NOMINAL_SCATTER = (0.01, 0.035, 0.035, 0.035, 0.035, 0.92, 0.36, 0.50, 0.40, 0.48, 0.90, 0.96, 0.030)
+_NOMINAL_ALPHA = (0.005, 0.002, 0.002, 0.002, 0.002, 0.45, 0.52, 0.60, 0.54, 0.50, 0.40, 10.0, 0.003)
+_NOMINAL_SCATTER = (0.01, 0.012, 0.012, 0.012, 0.012, 0.92, 0.42, 0.56, 0.46, 0.54, 0.92, 0.96, 0.015)
 
 
 def _orthonormal_basis(axis: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -170,33 +170,33 @@ def simulate_ultrasound_batch(
     a_lut[:, 1:5] = 0.002 + 0.003 * torch.rand(B, 4, device=device)
     a_lut[:, 12] = 0.002 + 0.006 * torch.rand(B, device=device)
 
-    s_lut = (base_s * (0.70 + 0.60 * torch.rand(B, n_cls, device=device))).clamp(0.0, 1.25)
-    s_lut[:, 0] = 0.008 + 0.025 * torch.rand(B, device=device)
-    # Realistic intraventricular acoustic clutter / sidelobe haze spanning crisp dark -> noisy clinical US!
-    s_lut[:, 1:5] = 0.008 + 0.140 * torch.rand(B, 4, device=device)
-    s_lut[:, 12] = 0.010 + 0.120 * torch.rand(B, device=device)
+    s_lut = (base_s * (0.75 + 0.50 * torch.rand(B, n_cls, device=device))).clamp(0.0, 1.25)
+    s_lut[:, 0] = 0.008 + 0.020 * torch.rand(B, device=device)
+    # Ventricular CSF is genuinely anechoic (low backscatter) with realistic mild acoustic clutter!
+    s_lut[:, 1:5] = 0.004 + 0.032 * torch.rand(B, 4, device=device)
+    s_lut[:, 12] = 0.005 + 0.035 * torch.rand(B, device=device)
 
     # Calibrated window-specific skull acoustic transparency
     # Remember synthetic skull shell is ~2 voxels (~3-4 mm); scale attenuation to match real window physics:
-    #   - Craniotomy / transfontanellar: open entry window (intact far-field skull base)
-    #   - Adult temporal TCS: thin squamous temporal bone (~2-5 dB one-way at 2 MHz -> clear midline/V3 view!)
-    #   - Fetal thin skull: very low ossification attenuation (~0.8-2 dB one-way)
+    #   - Craniotomy / transfontanellar: open entry window (far-field skull base gives gentle distal shadow)
+    #   - Adult temporal TCS: thin squamous temporal bone (~2-4 dB one-way at 2 MHz -> clear midline/V3 view!)
+    #   - Fetal thin skull: very low ossification attenuation (~0.6-1.5 dB one-way)
     skull_atten_scale = torch.ones(B, device=device)
     skull_z_scale = torch.ones(B, device=device)
     for b in range(B):
         wid = int(window_ids[b].item())
         if wid == 0:  # craniotomy / sonolucent implant
-            skull_atten_scale[b] = float(torch.empty(1).uniform_(0.25, 0.55).item())
-            skull_z_scale[b] = float(torch.empty(1).uniform_(0.70, 1.00).item())
+            skull_atten_scale[b] = float(torch.empty(1).uniform_(0.08, 0.22).item())
+            skull_z_scale[b] = float(torch.empty(1).uniform_(0.45, 0.70).item())
         elif wid == 1:  # neonatal transfontanellar (open fontanelle, mild far-field bone)
-            skull_atten_scale[b] = float(torch.empty(1).uniform_(0.22, 0.50).item())
-            skull_z_scale[b] = float(torch.empty(1).uniform_(0.55, 0.85).item())
+            skull_atten_scale[b] = float(torch.empty(1).uniform_(0.06, 0.18).item())
+            skull_z_scale[b] = float(torch.empty(1).uniform_(0.35, 0.60).item())
         elif wid == 2:  # adult temporal bone window (squamous window, strong blur + moderate bone loss)
-            skull_atten_scale[b] = float(torch.empty(1).uniform_(0.10, 0.24).item())
-            skull_z_scale[b] = float(torch.empty(1).uniform_(0.42, 0.62).item())
+            skull_atten_scale[b] = float(torch.empty(1).uniform_(0.08, 0.20).item())
+            skull_z_scale[b] = float(torch.empty(1).uniform_(0.35, 0.55).item())
         else:  # fetal thin skull
-            skull_atten_scale[b] = float(torch.empty(1).uniform_(0.05, 0.14).item())
-            skull_z_scale[b] = float(torch.empty(1).uniform_(0.35, 0.52).item())
+            skull_atten_scale[b] = float(torch.empty(1).uniform_(0.04, 0.12).item())
+            skull_z_scale[b] = float(torch.empty(1).uniform_(0.25, 0.45).item())
     a_lut[:, 11] = a_lut[:, 11] * skull_atten_scale
     z_lut[:, 11] = 1.49 + (z_lut[:, 11] - 1.49) * skull_z_scale
 
@@ -323,11 +323,11 @@ def simulate_ultrasound_batch(
     A_p = zas_polar[:, 1:2].clamp(min=0.0)
     S_p = zas_polar[:, 2:3].clamp(min=0.0)
 
-    # Open craniotomy & transfontanellar entry aperture: clear proximal skull bone (first 26% of ray)
-    # while leaving the distal contralateral skull base intact for realistic far-field bounce/shadow!
+    # Open craniotomy & transfontanellar entry aperture: clear proximal skull bone (first 52% of ray)
+    # so wide 3D cones don't clip lateral entry bone while far-field skull base remains intact!
     r_frac = torch.linspace(0.0, 1.0, n_r, device=device).view(1, 1, n_r, 1, 1)
-    open_entry_mask = ((window_ids == 0) | (window_ids == 1)).view(B, 1, 1, 1, 1) & (r_frac < 0.26)
-    A_p = torch.where(open_entry_mask, A_p.clamp(max=0.65), A_p)
+    open_entry_mask = ((window_ids == 0) | (window_ids == 1)).view(B, 1, 1, 1, 1) & (r_frac < 0.52)
+    A_p = torch.where(open_entry_mask, A_p.clamp(max=0.60), A_p)
     Z_p = torch.where(open_entry_mask, Z_p.clamp(max=1.78), Z_p)
 
     # 4. Coupled Fresnel Reflection + Two-Way Beer-Lambert Attenuation along radial axis R
@@ -338,22 +338,22 @@ def simulate_ultrasound_batch(
     dr_cm = (r_max_norm / float(n_r)) * (0.5 * cube_cm)
     neper_step = 0.2302585 * 2.0 * freq_mhz.view(B, 1, 1, 1, 1) * dr_cm.view(B, 1, 1, 1, 1) * A_p
     cum_atten = torch.cumsum(neper_step, dim=2)
-    cum_refl_loss = torch.cumsum(-torch.log((1.0 - refl.clamp(max=0.75)) ** 2), dim=2)
-    trans = torch.exp(-(cum_atten + 0.45 * cum_refl_loss).clamp(max=14.0))
+    cum_refl_loss = torch.cumsum(-torch.log((1.0 - refl.clamp(max=0.70)) ** 2), dim=2)
+    trans = torch.exp(-(cum_atten + 0.35 * cum_refl_loss).clamp(max=12.0))
 
     # Time-Gain Compensation (TGC): compensates parenchymal attenuation (~0.52 dB/cm/MHz)
     # -> authentic posterior acoustic enhancement behind low-attenuation CSF ventricles!
-    tgc_alpha = (0.44 + 0.22 * torch.rand(B, device=device)).view(B, 1, 1, 1, 1)
+    tgc_alpha = (0.48 + 0.20 * torch.rand(B, device=device)).view(B, 1, 1, 1, 1)
     r_depth_cm = r_lin.unsqueeze(1) * 0.5 * cube_cm.view(B, 1, 1, 1, 1)
     tgc_gain = torch.exp((0.2302585 * 2.0 * freq_mhz.view(B, 1, 1, 1, 1) * tgc_alpha * r_depth_cm).clamp(max=10.0))
-    eff_energy = (trans * tgc_gain).clamp(0.0, 2.8)
+    eff_energy = (trans * tgc_gain).clamp(0.0, 2.6)
 
-    # 5. Calibrated Anisotropic Complex Speckle Field (matches real 3D US lag-1/lag-2 correlation!)
+    # 5. Calibrated Anisotropic Complex Speckle Field (matches real 3D US lag-1 ~0.87, lag-2 ~0.72!)
     speckle_re = torch.randn(B, 1, n_r, n_el, n_az, device=device)
     speckle_im = torch.randn(B, 1, n_r, n_el, n_az, device=device)
-    env_fine = _convolve_polar_psf(speckle_re, speckle_im, blur_r=1.05, blur_lat=1.30)
-    env_med = _convolve_polar_psf(speckle_re, speckle_im, blur_r=1.35, blur_lat=2.05)
-    env_coarse = _convolve_polar_psf(speckle_re, speckle_im, blur_r=1.75, blur_lat=3.05)
+    env_fine = _convolve_polar_psf(speckle_re, speckle_im, blur_r=0.85, blur_lat=1.05)
+    env_med = _convolve_polar_psf(speckle_re, speckle_im, blur_r=1.10, blur_lat=1.55)
+    env_coarse = _convolve_polar_psf(speckle_re, speckle_im, blur_r=1.40, blur_lat=2.25)
 
     is_tcs = (window_ids == 2).float()
     grain_u = (torch.rand(B, device=device) * (1.0 - 0.35 * is_tcs) + 0.45 * is_tcs).clamp(0.0, 1.0)
@@ -363,23 +363,23 @@ def simulate_ultrasound_batch(
     speckle_env = w_f * env_fine + w_m * env_med + w_c * env_coarse
 
     # Random angular acoustic coupling dropout wedges (probe contact loss / bone edge shadow)
-    do_drop = torch.rand(B, device=device) < 0.30
+    do_drop = torch.rand(B, device=device) < 0.25
     if do_drop.any():
         az_idx = torch.linspace(-1.0, 1.0, n_az, device=device).view(1, 1, 1, n_az)
         for b in torch.where(do_drop)[0].tolist():
             c_az = float(torch.empty(1).uniform_(-0.9, 0.9).item())
-            w_az = float(torch.empty(1).uniform_(0.08, 0.24).item())
-            drop_atten = 1.0 - 0.80 * torch.exp(-0.5 * ((az_idx - c_az) / w_az) ** 2)
+            w_az = float(torch.empty(1).uniform_(0.08, 0.22).item())
+            drop_atten = 1.0 - 0.75 * torch.exp(-0.5 * ((az_idx - c_az) / w_az) ** 2)
             eff_energy[b] = eff_energy[b] * drop_atten
 
-    # Depth-dependent near-field reverberation / sidelobe clutter
-    reverb_strength = (0.04 + 0.16 * torch.rand(B, device=device)).view(B, 1, 1, 1, 1)
-    reverb = reverb_strength * torch.exp(-r_frac / 0.22) * (0.45 + 0.55 * speckle_env)
+    # Depth-dependent near-field reverberation / sidelobe clutter (decays before deep central ventricles!)
+    reverb_strength = (0.02 + 0.08 * torch.rand(B, device=device)).view(B, 1, 1, 1, 1)
+    reverb = reverb_strength * torch.exp(-r_frac / 0.14) * (0.45 + 0.55 * speckle_env)
 
     # Combine volumetric backscatter + directional specular boundary echoes + system noise
-    spec_weight = (2.5 + 3.5 * torch.rand(B, device=device)).view(B, 1, 1, 1, 1)
+    spec_weight = (1.8 + 2.2 * torch.rand(B, device=device)).view(B, 1, 1, 1, 1)
     echo_amp = torch.sqrt(eff_energy + 1e-6) * (S_p * speckle_env + spec_weight * torch.sqrt(refl + 1e-8)) + reverb
-    echo_amp = echo_amp + (0.01 + 0.03 * torch.rand(B, 1, 1, 1, 1, device=device)) * speckle_env
+    echo_amp = echo_amp + (0.006 + 0.015 * torch.rand(B, 1, 1, 1, 1, device=device)) * speckle_env
 
     # Dynamic-range log compression
     log_gain = 6.0 + 24.0 * torch.rand(B, 1, 1, 1, 1, device=device)
@@ -444,13 +444,16 @@ def simulate_ultrasound_batch(
     geom_fov = ((in_frustum > 0.5) & (bvs_cart[:, 2:3] > 0.25)).float()
     vis_mask = (bvs_cart[:, 1:2] * geom_fov).clamp(0.0, 1.0)
 
-    # Keep mild outside-head gel backscatter inside cone without harshly blacking out brain boundary
+    # Mask simulated US strictly to intracranial tissue + acoustic cone (so empty gel doesn't skew normalization!)
     in_head = (acoustic_seg > 0).unsqueeze(1).float()
-    us_raw = bvs_cart[:, 0:1] * (0.20 + 0.80 * in_head) * geom_fov
+    us_raw = bvs_cart[:, 0:1] * in_head * geom_fov
+    # Also intersect geometric FOV with head region so fov_mask matches real brain-only US frustum!
+    geom_fov = (geom_fov * in_head).float()
+    vis_mask = (vis_mask * in_head).clamp(0.0, 1.0)
 
-    # Optional light 3D Cartesian reconstruction blur (mimics real 2D->3D sweep voxel interpolation!)
-    if float(torch.rand(1).item()) < 0.70:
-        sigma_rec = float(torch.empty(1).uniform_(0.55, 1.25).item())
+    # Optional subtle 3D Cartesian reconstruction blur (keeps thin V3/V4 walls crisp while matching lag1 ~0.87!)
+    if float(torch.rand(1).item()) < 0.45:
+        sigma_rec = float(torch.empty(1).uniform_(0.35, 0.60).item())
         us_raw = _gaussian_blur_3d(us_raw, sigma_rec) * geom_fov
 
     # 7. Exact Real-US-Matched Per-Sample In-Frustum Percentile Normalization [p1, p99.5] -> [0, 1]
