@@ -137,7 +137,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--store-dir", required=True)
     ap.add_argument("--manifest", required=True)
-    ap.add_argument("--optimizer", default="muon", choices=["muon", "cautious_muon", "adamw"])
+    ap.add_argument("--optimizer", default="muon", choices=["muon", "cautious_muon", "normuon", "adamw"])
     ap.add_argument("--widths", default="0.5,1.0,1.5")
     ap.add_argument("--lrs", default="3e-4,1e-3,3e-3,1e-2")
     ap.add_argument("--steps", type=int, default=30)

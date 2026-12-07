@@ -257,7 +257,7 @@ def main() -> None:
     ap.add_argument("--no-attn", action="store_true")
     ap.add_argument("--no-aux", action="store_true")
     # Optimization
-    ap.add_argument("--optimizer", default="muon", choices=["muon", "cautious_muon", "adamw"])
+    ap.add_argument("--optimizer", default="muon", choices=["muon", "cautious_muon", "normuon", "adamw"])
     ap.add_argument("--lr", type=float, default=1.5e-3)
     ap.add_argument("--weight-decay", type=float, default=0.01)
     ap.add_argument("--steps", type=int, default=2500)

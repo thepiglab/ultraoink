@@ -46,7 +46,15 @@ def zeropower_via_newtonschulz(
 
 
 class Muon(torch.optim.Optimizer):
-    """Batched Newton-Schulz Muon optimizer supporting 2D matrices and 3D Conv kernels."""
+    """Batched Newton-Schulz Muon optimizer supporting 2D matrices and 3D Conv kernels.
+
+    Supports three modes:
+      - Classic Muon (`normuon=False, cautious=False`)
+      - Cautious Muon (`cautious=True`): sign-agreement masking with gradient
+      - NorMuon (`normuon=True`): neuron-wise (row-wise) second-moment adaptive normalization
+        after Newton-Schulz orthogonalization (preserves orthogonal direction while equalizing
+        per-output-channel / per-neuron step norms).
+    """
 
     def __init__(
         self,
@@ -59,6 +67,8 @@ class Muon(torch.optim.Optimizer):
         ns_dtype: torch.dtype | None = None,
         scale_mult: float = 1.0,
         cautious: bool = False,
+        normuon: bool = False,
+        beta2: float = 0.95,
     ) -> None:
         defaults = dict(
             lr=lr,
@@ -69,6 +79,8 @@ class Muon(torch.optim.Optimizer):
             ns_dtype=ns_dtype,
             scale_mult=scale_mult,
             cautious=cautious,
+            normuon=normuon,
+            beta2=beta2,
         )
         super().__init__(params, defaults)
 
@@ -80,6 +92,8 @@ class Muon(torch.optim.Optimizer):
             mom = group["momentum"]
             wd = group["weight_decay"]
             cautious = group["cautious"]
+            normuon = group["normuon"]
+            beta2 = group["beta2"]
 
             buckets: dict[tuple[tuple[int, int], torch.device], list[tuple[Tensor, Tensor, Tensor]]] = defaultdict(list)
             for p in group["params"]:
@@ -105,6 +119,18 @@ class Muon(torch.optim.Optimizer):
                 # Moonshot RMS-matching scale (0.2 * sqrt(max(m, n))) x muP spectral factor
                 scale = 0.2 * (max(shape) ** 0.5) * group["scale_mult"]
                 for (p, _, g), o in zip(items, O):
+                    if normuon:
+                        state = self.state[p]
+                        v_row = o.float().pow(2).mean(dim=-1, keepdim=True)  # [m, 1]
+                        if "normuon_v" not in state:
+                            state["normuon_v"] = v_row.clone()
+                        else:
+                            state["normuon_v"].lerp_(v_row, 1.0 - beta2)
+                        # Normalize per-row RMS while keeping overall Frobenius norm matched to o
+                        denom = state["normuon_v"].sqrt().clamp(min=1e-6)
+                        o_norm = o.float() / denom
+                        renorm = (o.float().norm() / (o_norm.norm() + 1e-8)).clamp(0.1, 10.0)
+                        o = (o_norm * renorm).to(o.dtype)
                     upd = o.reshape(p.shape).to(p.dtype)
                     if cautious:
                         mask = (upd * g > 0).to(p.dtype)
@@ -141,11 +167,12 @@ def build_mup_optimizers(
     cautious_muon: bool = False,
     lr_mult_fn: Callable[[str], float] | None = None,
 ) -> list[torch.optim.Optimizer]:
-    """Build exact muP-scaled optimizers (`muon`, `cautious_muon`, or `adamw`)."""
-    if optimizer_type not in ("muon", "cautious_muon", "adamw"):
+    """Build exact muP-scaled optimizers (`muon`, `cautious_muon`, `normuon`, or `adamw`)."""
+    if optimizer_type not in ("muon", "cautious_muon", "normuon", "adamw"):
         raise ValueError(f"Unsupported optimizer_type: {optimizer_type!r}")
-    use_muon = optimizer_type in ("muon", "cautious_muon")
+    use_muon = optimizer_type in ("muon", "cautious_muon", "normuon")
     cautious = cautious_muon or (optimizer_type == "cautious_muon")
+    normuon = optimizer_type == "normuon"
 
     owners: dict[int, torch.nn.Module] = {}
     for mod in model.modules():
@@ -195,7 +222,7 @@ def build_mup_optimizers(
     if adam_groups:
         opts.append(torch.optim.AdamW(adam_groups, lr=lr, betas=betas, fused=fused))
     if muon_groups:
-        opts.append(Muon(muon_groups, lr=lr, weight_decay=weight_decay, cautious=cautious))
+        opts.append(Muon(muon_groups, lr=lr, weight_decay=weight_decay, cautious=cautious, normuon=normuon))
 
     for opt in opts:
         for g in opt.param_groups:
