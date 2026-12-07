@@ -112,6 +112,10 @@ def main() -> None:
     ap.add_argument("--grid-size", type=int, default=96)
     ap.add_argument("--mindboggle-dir", default="", help="Root directory containing Mindboggle-101 T1.nii.gz + aseg.nii.gz")
     ap.add_argument("--fetal-sb-dir", default="", help="Root directory containing fetal_SB_atlas_GA* folders")
+    ap.add_argument("--extra-cohort-name", default="", help="Optional extra SynthSeg cohort name (e.g. isles24)")
+    ap.add_argument("--extra-mri-dir", default="", help="MRI root directory for extra SynthSeg cohort")
+    ap.add_argument("--extra-seg-dir", default="", help="SynthSeg mask directory for extra cohort")
+    ap.add_argument("--extra-morphometry", default="", help="Rust ultraoink-vol JSONL for QC filtering of extra cohort")
     args = ap.parse_args()
 
     store_dir = Path(args.base_store_dir)
@@ -254,12 +258,106 @@ def main() -> None:
                 print(f"WARN Fetal SB {ga_name}: {exc}")
         print(f"Fetal Spina Bifida Atlas: added={added_fetal} authentic fetal hydrocephalus train volumes")
 
+    added_extra, skipped_extra = 0, 0
+    if args.extra_cohort_name and args.extra_mri_dir and args.extra_seg_dir:
+        qc_pass_paths = None
+        if args.extra_morphometry and Path(args.extra_morphometry).is_file():
+            qc_pass_paths = set()
+            for line in Path(args.extra_morphometry).read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                if row.get("qc_ok", False):
+                    qc_pass_paths.add(Path(row["path"]).name)
+        mri_by_sub: dict[str, Path] = {}
+        for p in sorted(Path(args.extra_mri_dir).rglob("*_adc.nii.gz")):
+            mri_by_sub[p.name.split("_")[0]] = p
+        for p in sorted(Path(args.extra_mri_dir).rglob("*_dwi.nii.gz")):
+            sub = p.name.split("_")[0]
+            if sub not in mri_by_sub:
+                mri_by_sub[sub] = p
+        for p in sorted(Path(args.extra_mri_dir).rglob("*.nii*")):
+            sub = p.name.split("_")[0]
+            if sub not in mri_by_sub and "seg" not in p.name.lower() and "msk" not in p.name.lower():
+                mri_by_sub[sub] = p
+
+        for seg_p in sorted(Path(args.extra_seg_dir).glob("*_synthseg.nii.gz")):
+            if qc_pass_paths is not None and seg_p.name not in qc_pass_paths:
+                skipped_extra += 1
+                continue
+            sub = seg_p.name.replace("_synthseg.nii.gz", "")
+            mri_p = mri_by_sub.get(sub)
+            if mri_p is None:
+                skipped_extra += 1
+                continue
+            sample_id = f"{args.extra_cohort_name}__{sub}"
+            if sample_id in existing_ids:
+                continue
+            try:
+                mri_img = nib.load(mri_p)
+                seg_img = nib.load(seg_p)
+                mri_data = np.asarray(mri_img.dataobj, dtype=np.float32)
+                seg_data = np.asarray(seg_img.dataobj, dtype=np.int32)
+                if mri_data.shape[:3] != seg_data.shape[:3]:
+                    from nibabel.processing import resample_from_to
+                    mri_data = np.asarray(resample_from_to(mri_img, (seg_img.shape[:3], seg_img.affine), order=1).dataobj, dtype=np.float32)
+                canon = canonicalize_to_ras_grid(mri_data, seg_data, seg_img.affine, out_shape=(args.grid_size,) * 3, pad_mm=10.0)
+                maps = build_acoustic_and_target_maps(canon["fs_seg"])
+                vox_mm = float(canon["voxel_mm"])
+                vols = compute_exact_volumes_ml(maps["vent_seg"], vox_mm)
+                if float(vols[4]) < 3.0 or float(vols[2]) < 0.08:
+                    skipped_extra += 1
+                    continue
+                ahash = _anatomy_hash(maps["vent_seg"])
+                if ahash in heldout_hashes or sub in heldout_patients:
+                    skipped_extra += 1
+                    continue
+                v3w = _v3_width_mm(maps["vent_seg"], vox_mm)
+                npz_rel = f"vols_{args.grid_size}/{sample_id}.npz"
+                np.savez_compressed(
+                    store_dir / npz_rel,
+                    mri=canon["mri"],
+                    acoustic_seg=maps["acoustic_seg"],
+                    vent_seg=maps["vent_seg"],
+                    anchors=maps["anchor_masks"],
+                    voxel_mm=np.float32(vox_mm),
+                    volumes_ml=vols.astype(np.float32),
+                    v3_width_mm=np.float32(v3w),
+                )
+                records.append(
+                    {
+                        "sample_id": sample_id,
+                        "cohort": args.extra_cohort_name,
+                        "patient_id": f"{args.extra_cohort_name}_{sub}",
+                        "anatomy_hash": ahash,
+                        "split": "train",
+                        "npz_rel": npz_rel,
+                        "lv_left_ml": float(vols[0]),
+                        "lv_right_ml": float(vols[1]),
+                        "v3_ml": float(vols[2]),
+                        "v4_ml": float(vols[3]),
+                        "total_vent_ml": float(vols[4]),
+                        "v3_width_mm": v3w,
+                    }
+                )
+                existing_ids.add(sample_id)
+                added_extra += 1
+            except Exception as exc:
+                print(f"WARN {args.extra_cohort_name} {sub}: {exc}")
+                skipped_extra += 1
+        print(f"Extra cohort '{args.extra_cohort_name}': added={added_extra} QC-passed train volumes (skipped={skipped_extra})")
+
     audit = audit_splits(records)
     out_manifest = {
         **base,
         "records": records,
         "audit": audit,
-        "expanded_cohorts": {"mindboggle101_added": added_mb, "fetal_sb_added": added_fetal},
+        "expanded_cohorts": {
+            **base.get("expanded_cohorts", {}),
+            "mindboggle101_added": added_mb or base.get("expanded_cohorts", {}).get("mindboggle101_added", 0),
+            "fetal_sb_added": added_fetal or base.get("expanded_cohorts", {}).get("fetal_sb_added", 0),
+            f"{args.extra_cohort_name}_added": added_extra,
+        },
     }
     save_split_manifest(out_manifest, Path(args.out_manifest))
     print(f"Saved expanded zero-leakage manifest ({len(records)} total volumes) -> {args.out_manifest}")
