@@ -19,13 +19,14 @@ from safetensors.torch import save_file
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Upload UltraOink checkpoint to private Hugging Face repo.")
-    ap.add_argument("--run-dir", required=True, help="Directory containing best.pt, config.json, metrics.json")
+    ap.add_argument("--run-dir", required=True, help="Directory containing checkpoint, config.json, metrics.json")
     ap.add_argument("--repo-id", required=True, help="Target HF repo ID, e.g. user/ultraoink-3d-24m-muon-v1")
+    ap.add_argument("--ckpt-name", default="best.pt", help="Checkpoint filename inside run-dir (e.g. best.pt or best_clinical.pt)")
     ap.add_argument("--public", action="store_true", help="Explicitly make public (default is PRIVATE)")
     args = ap.parse_args()
 
     run_dir = Path(args.run_dir)
-    ckpt = torch.load(run_dir / "best.pt", map_location="cpu", weights_only=False)
+    ckpt = torch.load(run_dir / args.ckpt_name, map_location="cpu", weights_only=False)
     with (run_dir / "config.json").open("r", encoding="utf-8") as f:
         cfg = json.load(f)
     with (run_dir / "metrics.json").open("r", encoding="utf-8") as f:

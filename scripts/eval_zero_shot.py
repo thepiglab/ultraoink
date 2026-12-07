@@ -147,13 +147,14 @@ def main() -> None:
     ap.add_argument("--split", default="val")
     ap.add_argument("--allow-locked-test", action="store_true")
     ap.add_argument("--tta-flip", action="store_true")
+    ap.add_argument("--ckpt-name", default="best.pt")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     out_all = {}
     for run_dir in sorted(Path(args.runs_dir).glob(args.glob)):
-        ckpt = run_dir / "best.pt"
+        ckpt = run_dir / args.ckpt_name
         if not ckpt.is_file():
             continue
         res = eval_ckpt_on_real_us(

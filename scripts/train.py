@@ -35,7 +35,7 @@ from torch.utils.data import DataLoader, Dataset
 from ultraoink.data.pathology import apply_local_fov_crop_batch, apply_procedural_pathology_batch
 from ultraoink.data.splits import load_split_manifest
 from ultraoink.eval.metrics import compute_dice_per_class, summarize_volume_predictions
-from ultraoink.losses.composite import compute_ultraoink_loss
+from ultraoink.losses.composite import compute_fetal_2d_lv_loss, compute_ultraoink_loss
 from ultraoink.models.ultraoink3d import UltraOink3D, UltraOinkConfig
 from ultraoink.optim.muon import build_mup_optimizers
 from ultraoink.simulator.physics import WINDOW_NAMES, simulate_ultrasound_batch
@@ -118,6 +118,113 @@ class RealPairedUSDataset(Dataset):
         )
 
 
+class RealFetal2DDataset(Dataset):
+    """Loads strictly `split == 'train'` patient-disjoint real 2D fetal trans-ventricular US planes."""
+
+    def __init__(self, fetal_dir: Path, records: list[dict[str, Any]]) -> None:
+        self.items = []
+        for r in records:
+            z = np.load(fetal_dir / r["npz_rel"])
+            self.items.append(
+                (
+                    z["img"].astype(np.float16),
+                    z["brain_mask"].astype(np.uint8),
+                    z["lv_mask"].astype(np.uint8),
+                    np.float32(z["voxel_mm"]),
+                )
+            )
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+    def __getitem__(self, idx: int):
+        img, br, lv, vox = self.items[idx]
+        return (
+            torch.from_numpy(img.astype(np.float32)).unsqueeze(0),
+            torch.from_numpy(br.astype(np.float32)).unsqueeze(0),
+            torch.from_numpy(lv.astype(np.float32)).unsqueeze(0),
+            torch.tensor(float(vox), dtype=torch.float32),
+        )
+
+
+@torch.no_grad()
+def _compute_v3_width_mm(vent_seg: torch.Tensor, voxel_mm: torch.Tensor) -> torch.Tensor:
+    """Exact 95th-percentile 3rd-ventricle L-R transverse width (mm) along RAS dim 0."""
+    B, D = vent_seg.shape[0], vent_seg.shape[1]
+    device = vent_seg.device
+    v3_width_mm = torch.zeros(B, device=device, dtype=torch.float32)
+    d_idx = torch.arange(D, device=device, dtype=torch.float32).view(D, 1, 1)
+    for b in range(B):
+        v3m = vent_seg[b] == 3
+        if v3m.any():
+            has_col = v3m.any(dim=0)
+            hi = torch.where(v3m, d_idx, torch.full_like(d_idx, -1.0)).amax(dim=0)
+            lo = torch.where(v3m, d_idx, torch.full_like(d_idx, float(D + 1))).amin(dim=0)
+            spans = (hi[has_col] - lo[has_col] + 1.0) * voxel_mm[b]
+            v3_width_mm[b] = torch.quantile(spans, 0.95) if spans.numel() > 1 else spans.max()
+    return v3_width_mm
+
+
+@torch.no_grad()
+def _augment_and_embed_fetal_2d_batch(
+    img: torch.Tensor,
+    brain: torch.Tensor,
+    lv: torch.Tensor,
+    vox: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Augment 2D fetal trans-ventricular planes and embed as thin 3-voxel axial slabs in 3D."""
+    device = img.device
+    B, _, D, H = img.shape
+    # Random 2D H/V flips
+    for b in range(B):
+        if float(torch.rand(1, device=device).item()) < 0.5:
+            img[b] = torch.flip(img[b], dims=[1])
+            brain[b] = torch.flip(brain[b], dims=[1])
+            lv[b] = torch.flip(lv[b], dims=[1])
+        if float(torch.rand(1, device=device).item()) < 0.5:
+            img[b] = torch.flip(img[b], dims=[2])
+            brain[b] = torch.flip(brain[b], dims=[2])
+            lv[b] = torch.flip(lv[b], dims=[2])
+
+    # 2D affine rotation (±25 deg), zoom (0.88-1.14), shift (±12%)
+    ang = (torch.rand(B, device=device) * 2.0 - 1.0) * (25.0 * math.pi / 180.0)
+    zoom = 0.88 + 0.26 * torch.rand(B, device=device)
+    tx = (torch.rand(B, device=device) * 2.0 - 1.0) * 0.12
+    ty = (torch.rand(B, device=device) * 2.0 - 1.0) * 0.12
+    ca, sa = torch.cos(ang) * zoom, torch.sin(ang) * zoom
+    theta = torch.zeros(B, 2, 3, device=device)
+    theta[:, 0, 0] = ca
+    theta[:, 0, 1] = -sa
+    theta[:, 0, 2] = tx
+    theta[:, 1, 0] = sa
+    theta[:, 1, 1] = ca
+    theta[:, 1, 2] = ty
+    grid2d = F.affine_grid(theta, size=(B, 1, D, H), align_corners=True)
+
+    img_w = F.grid_sample(img, grid2d, mode="bilinear", padding_mode="zeros", align_corners=True)
+    br_w = (F.grid_sample(brain, grid2d, mode="nearest", padding_mode="zeros", align_corners=True) > 0.5).float()
+    lv_w = (F.grid_sample(lv, grid2d, mode="nearest", padding_mode="zeros", align_corners=True) > 0.5).float() * br_w
+    vox_w = vox * zoom
+
+    # Smooth 2D multiplicative gain bias + gamma
+    bias2d = torch.exp(F.interpolate(torch.randn(B, 1, 5, 5, device=device) * 0.25, size=(D, H), mode="bilinear", align_corners=True))
+    gamma = torch.empty(B, 1, 1, 1, device=device).uniform_(0.75, 1.30)
+    img_w = ((img_w.clamp(0.0, 1.0).pow(gamma) * bias2d) * br_w).clamp(0.0, 1.0)
+
+    # Embed as 3-voxel thin axial slab at randomized central slice_z in [D//2 - 6, D//2 + 6]
+    vol = torch.zeros(B, 1, D, H, D, device=device, dtype=torch.float32)
+    fov = torch.zeros(B, 1, D, H, D, device=device, dtype=torch.float32)
+    margin = max(2, min(6, D // 16))
+    slice_z = torch.randint(D // 2 - margin, D // 2 + margin + 1, (B,), device=device)
+    for b in range(B):
+        cz = int(slice_z[b].item())
+        for dz in (-1, 0, 1):
+            vol[b, 0, :, :, cz + dz] = img_w[b, 0]
+            fov[b, 0, :, :, cz + dz] = br_w[b, 0]
+
+    return vol, fov, br_w[:, 0], lv_w[:, 0], vox_w, slice_z
+
+
 @torch.no_grad()
 def _augment_real_us_batch(
     us: torch.Tensor,
@@ -128,8 +235,10 @@ def _augment_real_us_batch(
     vox: torch.Tensor,
     vols: torch.Tensor,
     v3w: torch.Tensor,
+    heavy_aug: bool = False,
 ) -> tuple[torch.Tensor, ...]:
-    """Exact physical 3D augmentation (L/R chirality flip, rotation, translation, zoom, contrast) for real 3D US."""
+    """Exact physical 3D augmentation (L/R chirality flip, rotation, translation, zoom, elastic warp,
+    gain bias, speckle/haze, partial-cone dropout) for paired real 3D US + MRI."""
     device = us.device
     B, _, D, H, W = us.shape
     us, fov, mri, vent, anc, vox, vols, v3w = (
@@ -154,7 +263,8 @@ def _augment_real_us_batch(
     zz, yy, xx = torch.meshgrid(gd, gh, gw, indexing="ij")
     base = torch.stack([xx, yy, zz], dim=-1).unsqueeze(0).expand(B, -1, -1, -1, -1)
 
-    ang = (torch.rand(B, 3, device=device) * 2.0 - 1.0) * (20.0 * math.pi / 180.0)
+    max_deg = 24.0 if heavy_aug else 20.0
+    ang = (torch.rand(B, 3, device=device) * 2.0 - 1.0) * (max_deg * math.pi / 180.0)
     cx, sx, cy, sy, cz, sz = (
         torch.cos(ang[:, 0]), torch.sin(ang[:, 0]),
         torch.cos(ang[:, 1]), torch.sin(ang[:, 1]),
@@ -170,11 +280,20 @@ def _augment_real_us_batch(
     R[:, 2, 0] = -sy
     R[:, 2, 1] = sx * cy
     R[:, 2, 2] = cx * cy
-    zoom = 0.92 + 0.16 * torch.rand(B, device=device)
+    zoom = (0.88 + 0.26 * torch.rand(B, device=device)) if heavy_aug else (0.92 + 0.16 * torch.rand(B, device=device))
     vox = vox * zoom
     R = R * zoom.view(B, 1, 1)
-    shift = (torch.rand(B, 3, device=device) * 2.0 - 1.0) * 0.12
+    max_shift = 0.14 if heavy_aug else 0.12
+    shift = (torch.rand(B, 3, device=device) * 2.0 - 1.0) * max_shift
     grid = torch.einsum("bdhwi,bji->bdhwj", base, R) + shift.view(B, 1, 1, 1, 3)
+
+    if heavy_aug:
+        # Smooth low-frequency 3D elastic deformation applied identically to US, FOV, MRI, vent, anchors
+        do_el = torch.rand(B, device=device) < 0.60
+        if do_el.any():
+            coarse = torch.randn(B, 3, 6, 6, 6, device=device) * 0.045
+            disp = F.interpolate(coarse, size=(D, H, W), mode="trilinear", align_corners=True).permute(0, 2, 3, 4, 1)
+            grid = grid + disp * do_el.view(B, 1, 1, 1, 1).float()
 
     us = F.grid_sample(us, grid, mode="bilinear", padding_mode="zeros", align_corners=True)
     fov = (F.grid_sample(fov, grid, mode="nearest", padding_mode="zeros", align_corners=True) > 0.5).float()
@@ -182,11 +301,45 @@ def _augment_real_us_batch(
     vent = F.grid_sample(vent.unsqueeze(1).float(), grid, mode="nearest", padding_mode="zeros", align_corners=True).squeeze(1).long()
     anc = F.grid_sample(anc, grid, mode="nearest", padding_mode="zeros", align_corners=True)
 
-    # Mild intensity/gamma augmentation inside real US frustum
-    gamma = torch.empty(B, 1, 1, 1, 1, device=device).uniform_(0.75, 1.30)
-    us = (us.clamp(0.0, 1.0).pow(gamma) * fov).clamp(0.0, 1.0)
+    # Intensity, 3D gain/TGC bias, speckle/haze, and partial-cone FOV dropout
+    gamma = torch.empty(B, 1, 1, 1, 1, device=device).uniform_(0.70, 1.35)
+    us = us.clamp(0.0, 1.0).pow(gamma)
+    if heavy_aug:
+        # Smooth 3D multiplicative gain/TGC bias field (p=0.75)
+        do_bias = torch.rand(B, device=device) < 0.75
+        if do_bias.any():
+            b_coarse = torch.randn(B, 1, 5, 5, 5, device=device) * 0.28
+            bias = torch.exp(F.interpolate(b_coarse, size=(D, H, W), mode="trilinear", align_corners=True))
+            us = torch.where(do_bias.view(B, 1, 1, 1, 1), us * bias, us)
+        # Multiplicative speckle perturbation + clinical low-CNR haze (p=0.50)
+        do_haze = torch.rand(B, device=device) < 0.50
+        if do_haze.any():
+            h = torch.empty(B, 1, 1, 1, 1, device=device).uniform_(0.05, 0.24)
+            fg_mean = (us * fov).flatten(1).sum(dim=1) / fov.flatten(1).sum(dim=1).clamp(min=1.0)
+            speck = 1.0 + torch.randn_like(us) * 0.08
+            us_h = ((1.0 - h) * (us * speck) + h * fg_mean.view(B, 1, 1, 1, 1)).clamp(0.0, 1.0)
+            us = torch.where(do_haze.view(B, 1, 1, 1, 1), us_h, us)
+        # Random partial-cone half-space FOV dropout (p=0.50): clips 12-38% of active FOV
+        # so the model cannot memorize a fixed probe frustum and learns true 3D completion!
+        for b in range(B):
+            if float(torch.rand(1, device=device).item()) < 0.50:
+                active = fov[b, 0] > 0.5
+                n_act = int(active.sum().item())
+                if n_act > 512:
+                    nvec = torch.randn(3, device=device)
+                    nvec = nvec / nvec.norm().clamp(min=1e-6)
+                    proj = (base[b] * nvec.view(1, 1, 1, 3)).sum(dim=-1)
+                    vals = proj[active]
+                    if vals.numel() > 50000:
+                        vals = vals[::4]
+                    q = float(torch.empty(1, device=device).uniform_(0.12, 0.38).item())
+                    thr = torch.quantile(vals, q)
+                    keep = (proj >= thr).float()
+                    fov[b, 0] = fov[b, 0] * keep
+
+    us = (us * fov).clamp(0.0, 1.0)
     vols_w = _compute_in_box_vols(vent, vox)
-    v3w_w = v3w * zoom
+    v3w_w = _compute_v3_width_mm(vent, vox) if heavy_aug else (v3w * zoom)
     return us, fov, mri, vent, anc, vox, vols_w, v3w_w
 
 
@@ -376,6 +529,61 @@ def evaluate_real_paired_us(
     return res
 
 
+@torch.no_grad()
+def evaluate_fetal_2d_val(
+    model: UltraOink3D,
+    fetal_dir: Path,
+    fetal_manifest_path: Path,
+    split: str,
+    device: torch.device,
+    allow_locked_test: bool = False,
+) -> dict[str, Any]:
+    """Evaluate zero-leakage patient-disjoint 2D fetal trans-ventricular LV Dice & Area-vs-Vol r."""
+    recs = load_split_manifest(fetal_manifest_path, split=split, allow_locked_test=allow_locked_test)
+    if not recs:
+        return {"n_scans": 0}
+    model.eval()
+    dices, vis_dices, pred_vols, lv_areas = [], [], [], []
+    for r in recs:
+        z = np.load(fetal_dir / r["npz_rel"])
+        img = z["img"].astype(np.float32)
+        br = z["brain_mask"] > 0
+        lv = z["lv_mask"] > 0
+        G = img.shape[0]
+        vol = np.zeros((G, G, G), dtype=np.float32)
+        fov = np.zeros((G, G, G), dtype=np.float32)
+        mid_z = G // 2
+        for dz in (-1, 0, 1):
+            vol[:, :, mid_z + dz] = img
+            fov[:, :, mid_z + dz] = br.astype(np.float32)
+        us_t = torch.from_numpy(vol).view(1, 1, G, G, G).to(device, dtype=torch.float32)
+        fov_t = torch.from_numpy(fov).view(1, 1, G, G, G).to(device, dtype=torch.float32)
+        vox_t = torch.tensor([float(z["voxel_mm"])], dtype=torch.float32, device=device)
+        mod_t = torch.ones(1, dtype=torch.long, device=device)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+            out = model(us_t, fov_t, vox_t, mod_t)
+        pcls = out["full_logits"][0].argmax(dim=0)[:, :, mid_z].cpu().numpy()
+        plv = ((pcls == 1) | (pcls == 2)) & br
+        inter = int((plv & lv).sum())
+        denom = int(plv.sum()) + int(lv.sum())
+        dices.append((2.0 * inter / denom) if denom > 0 else 0.0)
+        vcls = out["vis_logits"][0].argmax(dim=0)[:, :, mid_z].cpu().numpy()
+        vlv = ((vcls == 1) | (vcls == 2)) & br
+        vi = int((vlv & lv).sum())
+        vd = int(vlv.sum()) + int(lv.sum())
+        vis_dices.append((2.0 * vi / vd) if vd > 0 else 0.0)
+        pred_vols.append(float(out["pred_vol_ml"][0, 4].float().item()))
+        lv_areas.append(float(z["lv_area_mm2"]))
+    model.train()
+    corr = float(np.corrcoef(lv_areas, pred_vols)[0, 1]) if len(dices) >= 5 and np.std(pred_vols) > 1e-6 else 0.0
+    return {
+        "n_scans": len(dices),
+        "lv_dice": float(np.mean(dices)),
+        "vis_lv_dice": float(np.mean(vis_dices)),
+        "area_vol_r": corr,
+    }
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Train single-model UltraOink3D foundation model.")
     ap.add_argument("--run-name", required=True)
@@ -418,6 +626,14 @@ def main() -> None:
     ap.add_argument("--max-rot-deg", type=float, default=24.0)
     ap.add_argument("--max-shift-frac", type=float, default=0.14)
     ap.add_argument("--real-train-prob", type=float, default=0.0, help="Prob of mixing real paired US `train` split only (0=pure Sim2Real)")
+    ap.add_argument("--real-prob-end", type=float, default=-1.0, help="If >=0, cosine-decay real_train_prob down to this value")
+    ap.add_argument("--real-heavy-aug", action="store_true", help="Enable v0.5 elastic/bias/haze/partial-cone dropout aug on real 3D US")
+    ap.add_argument("--real-distill", action="store_true", help="Enable v0.5 paired real-US -> real-MRI BrainID feature distillation")
+    ap.add_argument("--fetal-2d-dir", default="", help="Zero-leakage pre-built 2D fetal trans-ventricular US store dir")
+    ap.add_argument("--fetal-2d-manifest", default="", help="Zero-leakage manifest_fetal_2d_*.json")
+    ap.add_argument("--fetal-2d-prob", type=float, default=0.0, help="Prob of mixing real 2D fetal LV `train` split batches")
+    ap.add_argument("--fetal-2d-weight", type=float, default=0.45, help="Loss weight on 2D fetal LV supervision batches")
+    ap.add_argument("--v3-boost", type=float, default=1.0, help="Extra loss multiplier on clinically critical 3rd ventricle (V3)")
     ap.add_argument("--compile", action="store_true")
     ap.add_argument("--seed", type=int, default=20261206)
     args = ap.parse_args()
@@ -450,7 +666,24 @@ def main() -> None:
             real_train_ds = RealPairedUSDataset(Path(args.real_us_dir), real_train_recs)
             real_train_loader = DataLoader(real_train_ds, batch_size=args.batch_size, shuffle=True, drop_last=True)
             real_train_iter = iter(real_train_loader)
-            print(f"[{args.run_name}] Mixed-domain real US enabled: train={len(real_train_recs)} scans (p={args.real_train_prob}; val/locked_test strictly excluded)")
+            print(
+                f"[{args.run_name}] Mixed-domain real 3D US enabled: train={len(real_train_recs)} scans "
+                f"(p={args.real_train_prob}->{args.real_prob_end if args.real_prob_end >= 0 else args.real_train_prob}, "
+                f"heavy_aug={args.real_heavy_aug}, distill={args.real_distill}; val/locked_test strictly excluded)"
+            )
+
+    fetal_train_iter = None
+    fetal_train_loader = None
+    if args.fetal_2d_prob > 0.0 and args.fetal_2d_dir and args.fetal_2d_manifest:
+        fetal_train_recs = load_split_manifest(Path(args.fetal_2d_manifest), split="train")
+        if len(fetal_train_recs) >= args.batch_size:
+            fetal_train_ds = RealFetal2DDataset(Path(args.fetal_2d_dir), fetal_train_recs)
+            fetal_train_loader = DataLoader(fetal_train_ds, batch_size=args.batch_size, shuffle=True, drop_last=True)
+            fetal_train_iter = iter(fetal_train_loader)
+            print(
+                f"[{args.run_name}] Real 2D fetal US enabled: train={len(fetal_train_recs)} scans "
+                f"(p={args.fetal_2d_prob}, w={args.fetal_2d_weight}; val/locked_test strictly excluded)"
+            )
 
     blocks = tuple(int(x) for x in args.blocks.split(","))
     cfg = UltraOinkConfig(
@@ -498,6 +731,7 @@ def main() -> None:
 
     history: list[dict[str, Any]] = []
     best_score = -1e9
+    best_clinical_score = -1e9
     best_eval: dict[str, Any] = {}
     t_start = time.time()
     train_iter = iter(train_loader)
@@ -514,12 +748,20 @@ def main() -> None:
         kd_scale = min(1.0, float(step) / float(max(1, args.kd_warmup_steps))) if args.kd_warmup_steps > 0 else 1.0
         eff_w_distill = args.w_distill * kd_scale
 
+        # Optional cosine decay on real_train_prob to prevent late low-LR memorization on small real cohorts
+        if args.real_prob_end >= 0.0 and args.real_train_prob > 0.0:
+            prog_r = min(max(float(step - 1) / float(max(1, args.steps)), 0.0), 1.0)
+            eff_real_prob = args.real_prob_end + 0.5 * (args.real_train_prob - args.real_prob_end) * (1.0 + math.cos(math.pi * prog_r))
+        else:
+            eff_real_prob = args.real_train_prob
+
         for opt in opts:
             opt.zero_grad(set_to_none=True)
 
         step_stats: dict[str, float] = {}
         for _micro in range(args.grad_accum):
-            if real_train_loader is not None and float(torch.rand(1).item()) < args.real_train_prob:
+            u_mix = float(torch.rand(1).item())
+            if real_train_loader is not None and u_mix < eff_real_prob:
                 try:
                     r_us, r_fov, r_mri, r_vent, r_anc, r_vox, r_vols, r_v3w = next(real_train_iter)
                 except StopIteration:
@@ -534,20 +776,65 @@ def main() -> None:
                 r_vols = r_vols.to(device, non_blocking=True)
                 r_v3w = r_v3w.to(device, non_blocking=True)
                 r_us, r_fov, r_mri, r_vent, r_anc, r_vox, r_vols, r_v3w = _augment_real_us_batch(
-                    r_us, r_fov, r_mri, r_vent, r_anc, r_vox, r_vols, r_v3w
+                    r_us, r_fov, r_mri, r_vent, r_anc, r_vox, r_vols, r_v3w, heavy_aug=args.real_heavy_aug
                 )
                 B_r = r_us.shape[0]
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                    r_mri_feat = None
+                    loss_r_mri = r_us.new_zeros(())
+                    if args.real_distill and eff_w_distill > 0.0:
+                        r_mri_aug = r_mri
+                        if torch.rand(1).item() < 0.40:
+                            rg = torch.empty(B_r, 1, 1, 1, 1, device=device).uniform_(0.7, 1.5)
+                            r_mri_aug = r_mri_aug.clamp(0.0, 1.0).pow(rg)
+                        ones_r = torch.ones_like(r_mri_aug)
+                        out_rm = model_run(r_mri_aug, ones_r, r_vox, torch.zeros(B_r, dtype=torch.long, device=device))
+                        loss_r_mri, _ = compute_ultraoink_loss(
+                            out_rm,
+                            r_vent,
+                            ones_r,
+                            r_vols,
+                            r_v3w,
+                            anchors=r_anc,
+                            w_distill=0.0,
+                            v3_boost=args.v3_boost,
+                        )
+                        r_mri_feat = out_rm["brainid_feat"].detach()
+
                     out_r = model_run(r_us, r_fov, r_vox, torch.ones(B_r, dtype=torch.long, device=device))
-                    loss, st = compute_ultraoink_loss(
+                    loss_r, st = compute_ultraoink_loss(
                         out_r,
                         r_vent,
                         r_fov,
                         r_vols,
                         r_v3w,
                         anchors=r_anc,
-                        w_distill=0.0,
+                        mri_teacher_feat=r_mri_feat,
+                        w_distill=eff_w_distill if r_mri_feat is not None else 0.0,
+                        v3_boost=args.v3_boost,
                     )
+                    loss = loss_r + 0.25 * loss_r_mri
+                (loss / float(args.grad_accum)).backward()
+                for k, v in st.items():
+                    step_stats[k] = step_stats.get(k, 0.0) + v / float(args.grad_accum)
+                continue
+
+            if fetal_train_loader is not None and u_mix < (eff_real_prob + args.fetal_2d_prob):
+                try:
+                    f_img, f_br, f_lv, f_vox = next(fetal_train_iter)
+                except StopIteration:
+                    fetal_train_iter = iter(fetal_train_loader)
+                    f_img, f_br, f_lv, f_vox = next(fetal_train_iter)
+                f_img = f_img.to(device, non_blocking=True)
+                f_br = f_br.to(device, non_blocking=True)
+                f_lv = f_lv.to(device, non_blocking=True)
+                f_vox = f_vox.to(device, non_blocking=True)
+                f_vol, f_fov, f_br2d, f_lv2d, f_vox_w, f_z = _augment_and_embed_fetal_2d_batch(f_img, f_br, f_lv, f_vox)
+                B_f = f_vol.shape[0]
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                    out_f = model_run(f_vol, f_fov, f_vox_w, torch.ones(B_f, dtype=torch.long, device=device))
+                    loss_f, st = compute_fetal_2d_lv_loss(out_f, f_br2d, f_lv2d, f_z)
+                    loss = args.fetal_2d_weight * loss_f
                 (loss / float(args.grad_accum)).backward()
                 for k, v in st.items():
                     step_stats[k] = step_stats.get(k, 0.0) + v / float(args.grad_accum)
@@ -600,6 +887,7 @@ def main() -> None:
                         aug["v3_width_mm"],
                         anchors=aug["anchors"],
                         w_distill=0.0,
+                        v3_boost=args.v3_boost,
                     )
                 else:
                     fov_mri = torch.ones_like(mri_aug)
@@ -614,6 +902,7 @@ def main() -> None:
                             aug["v3_width_mm"],
                             anchors=aug["anchors"],
                             w_distill=0.0,
+                            v3_boost=args.v3_boost,
                         )
                         mri_feat = out_mri["brainid_feat"].detach()
                     else:
@@ -672,6 +961,7 @@ def main() -> None:
                         mri_teacher_feat=kd_feat_use,
                         in_box_volumes_ml=in_box_vols,
                         w_distill=eff_w_distill,
+                        v3_boost=args.v3_boost,
                     )
                     loss = loss_us + 0.35 * loss_mri
 
@@ -714,6 +1004,14 @@ def main() -> None:
                     split="val",
                     device=device,
                 )
+            if args.fetal_2d_dir and args.fetal_2d_manifest:
+                ev["fetal_2d_val"] = evaluate_fetal_2d_val(
+                    eval_model,
+                    Path(args.fetal_2d_dir),
+                    Path(args.fetal_2d_manifest),
+                    split="val",
+                    device=device,
+                )
             ev["step"] = step
             ev["used_ema"] = eval_model is ema_model
             ev["elapsed_s"] = round(time.time() - t_start, 2)
@@ -732,11 +1030,21 @@ def main() -> None:
             score = us_d + 0.5 * us_v3_d + 0.35 * us_tot_r + 0.25 * us_v3_r - 0.10 * us_nll
 
             real_str = ""
+            clin_score = score
+            has_clinical_val = False
             if "real_us_val" in ev and ev["real_us_val"].get("n_scans", 0) > 0:
+                has_clinical_val = True
                 rv = ev["real_us_val"]["volumes"]["total"]
                 rv3 = ev["real_us_val"]["volumes"]["v3"]
                 rd = ev["real_us_val"].get("vis_fov_dice", {}).get("mean4", 0.0)
                 real_str = f" | REAL-US val: visD4={rd:.3f} tot_r={rv['pearson_r']:.3f} MAE={rv['mae_ml']:.1f}mL v3_r={rv3['pearson_r']:.3f}"
+                real_sub = rd + 0.50 * rv["pearson_r"] + 0.35 * rv3["pearson_r"] - 0.025 * min(rv["mae_ml"], 40.0)
+                clin_score = 0.45 * score + 0.55 * real_sub
+            if "fetal_2d_val" in ev and ev["fetal_2d_val"].get("n_scans", 0) > 0:
+                has_clinical_val = True
+                fv = ev["fetal_2d_val"]
+                real_str += f" | FETAL-2D val: LV_D={fv['lv_dice']:.3f} r={fv['area_vol_r']:+.2f}"
+                clin_score = clin_score + 0.30 * fv["lv_dice"]
 
             print(
                 f"=== VAL step {step} ({'EMA' if ev['used_ema'] else 'RAW'}) | MRI: D4={mri_d:.4f} MAE={mri_mae:.2f}mL | "
@@ -756,6 +1064,19 @@ def main() -> None:
                         "val_metrics": ev,
                     },
                     out_dir / "best.pt",
+                )
+
+            if has_clinical_val and clin_score > best_clinical_score:
+                best_clinical_score = clin_score
+                torch.save(
+                    {
+                        "step": step,
+                        "best_clinical_score": best_clinical_score,
+                        "model_cfg": asdict(cfg),
+                        "state_dict": eval_model.state_dict(),
+                        "val_metrics": ev,
+                    },
+                    out_dir / "best_clinical.pt",
                 )
 
             with (out_dir / "metrics.json").open("w", encoding="utf-8") as f:

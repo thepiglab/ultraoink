@@ -9,7 +9,7 @@ import torch
 from ultraoink.data.labels import build_acoustic_and_target_maps, compute_exact_volumes_ml
 from ultraoink.data.pathology import apply_local_fov_crop_batch, apply_procedural_pathology_batch
 from ultraoink.data.splits import audit_splits, build_zero_leakage_splits
-from ultraoink.losses.composite import compute_ultraoink_loss
+from ultraoink.losses.composite import compute_fetal_2d_lv_loss, compute_ultraoink_loss
 from ultraoink.models.ultraoink3d import UltraOink3D, UltraOinkConfig
 from ultraoink.optim.muon import build_mup_optimizers
 from ultraoink.simulator.physics import simulate_ultrasound_batch
@@ -99,10 +99,40 @@ def test_physics_simulator_and_model_step_cpu():
     out = model(cr["us_vol"], cr["fov_mask"], cr["voxel_mm"], torch.ones(B, dtype=torch.long))
     assert out["ds1_logits"] is not None and out["ds2_logits"] is not None
     loss, stats = compute_ultraoink_loss(
-        out, cr["vent_seg"], cr["fov_mask"], aug["volumes_ml"], aug["v3_width_mm"], anchors=cr["anchors"]
+        out, cr["vent_seg"], cr["fov_mask"], aug["volumes_ml"], aug["v3_width_mm"], anchors=cr["anchors"], v3_boost=1.5
     )
     assert torch.isfinite(loss)
     loss.backward()
     for o in opts:
         o.step()
     assert stats["loss"] > 0.0
+
+
+def test_fetal_2d_lv_loss_and_grad():
+    B, D = 2, 32
+    cfg = UltraOinkConfig(
+        base_channels=(8, 16, 32, 32),
+        width_mult=1.0,
+        blocks_per_stage=(1, 1, 1, 1),
+        bottleneck_layers=1,
+        head_dim=16,
+        use_mirror_fusion=False,
+        use_deep_supervision=False,
+    )
+    model = UltraOink3D(cfg)
+    vol = torch.zeros(B, 1, D, D, D)
+    fov = torch.zeros(B, 1, D, D, D)
+    br = torch.zeros(B, D, D)
+    lv = torch.zeros(B, D, D)
+    br[:, 6:26, 6:26] = 1.0
+    lv[:, 12:18, 12:18] = 1.0
+    slice_z = torch.tensor([D // 2, D // 2 - 2], dtype=torch.long)
+    for b in range(B):
+        cz = int(slice_z[b].item())
+        for dz in (-1, 0, 1):
+            vol[b, 0, :, :, cz + dz] = br[b] * 0.5
+            fov[b, 0, :, :, cz + dz] = br[b]
+    out = model(vol, fov, torch.full((B,), 0.8), torch.ones(B, dtype=torch.long))
+    loss, stats = compute_fetal_2d_lv_loss(out, br, lv, slice_z)
+    assert torch.isfinite(loss) and stats["loss"] > 0.0
+    loss.backward()

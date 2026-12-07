@@ -76,13 +76,24 @@ def compute_ultraoink_loss(
     w_v3_width: float = 0.15,
     w_distill: float = 0.30,
     w_deep_sup: float = 0.25,
+    v3_boost: float = 1.0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     device = vent_seg.device
-    ce_w = torch.tensor(VENT_CE_WEIGHTS, device=device, dtype=torch.float32)
+    ce_weights = list(VENT_CE_WEIGHTS)
+    dice_weights = list(VENT_DICE_WEIGHTS)
+    vol_weights = list(VOL_NLL_WEIGHTS)
+    if v3_boost != 1.0:
+        ce_weights[3] = ce_weights[3] * float(v3_boost)
+        dice_weights[2] = dice_weights[2] * float(v3_boost)
+        vol_weights[2] = vol_weights[2] * float(v3_boost)
+        w_v3_width = w_v3_width * float(v3_boost)
+
+    ce_w = torch.tensor(ce_weights, device=device, dtype=torch.float32)
+    dice_w_t = tuple(dice_weights)
 
     # 1. Full 3D ventricle completion loss
     loss_full_ce = F.cross_entropy(out["full_logits"].float(), vent_seg, weight=ce_w)
-    loss_full_dice = weighted_multiclass_dice_loss(out["full_logits"], vent_seg)
+    loss_full_dice = weighted_multiclass_dice_loss(out["full_logits"], vent_seg, class_weights=dice_w_t)
     loss_full = loss_full_dice + 0.5 * loss_full_ce
 
     # 1b. Optional multi-scale deep supervision (nnU-Net style auxiliary decoder heads)
@@ -95,13 +106,15 @@ def compute_ultraoink_loss(
                     vent_seg.unsqueeze(1).float(), size=dsl.shape[2:], mode="nearest"
                 ).squeeze(1).long()
                 l_ce = F.cross_entropy(dsl.float(), tgt_ds, weight=ce_w)
-                l_dc = weighted_multiclass_dice_loss(dsl, tgt_ds)
+                l_dc = weighted_multiclass_dice_loss(dsl, tgt_ds, class_weights=dice_w_t)
                 loss_ds = loss_ds + scale_w * (l_dc + 0.5 * l_ce)
 
     # 2. Visible-only ventricle loss (masked to acoustically illuminated region)
     vis_region = (fov_mask > 0.15)
     vis_target = torch.where(vis_region[:, 0], vent_seg, torch.zeros_like(vent_seg))
-    loss_vis_dice = weighted_multiclass_dice_loss(out["vis_logits"], vis_target, mask=vis_region)
+    loss_vis_dice = weighted_multiclass_dice_loss(
+        out["vis_logits"], vis_target, class_weights=dice_w_t, mask=vis_region
+    )
     loss_vis_ce_vox = F.cross_entropy(out["vis_logits"].float(), vis_target, weight=ce_w, reduction="none")
     vis_denom = vis_region[:, 0].float().sum().clamp(min=1.0)
     loss_vis_ce = (loss_vis_ce_vox * vis_region[:, 0].float()).sum() / vis_denom
@@ -123,7 +136,7 @@ def compute_ultraoink_loss(
     log_true = torch.log(volumes_ml.float().clamp(min=0.0) + 0.1)  # [B, 5]
     log_mean = out["log_vol_mean"].float()
     log_var = out["log_vol_logvar"].float()
-    vol_w = torch.tensor(VOL_NLL_WEIGHTS, device=device, dtype=torch.float32).unsqueeze(0)
+    vol_w = torch.tensor(vol_weights, device=device, dtype=torch.float32).unsqueeze(0)
 
     sq_err = (log_mean - log_true) ** 2
     nll_per = 0.5 * (torch.exp(-log_var) * sq_err + log_var)
@@ -168,5 +181,56 @@ def compute_ultraoink_loss(
         "l_seg_vol": float(loss_seg_vol.detach().item()),
         "l_v3w": float(loss_v3_w.detach().item()),
         "l_kd": float(loss_distill.detach().item()),
+    }
+    return total, stats
+
+
+def compute_fetal_2d_lv_loss(
+    out: dict[str, torch.Tensor],
+    brain_2d: torch.Tensor,
+    lv_2d: torch.Tensor,
+    slice_z: torch.Tensor,
+    pos_weight: float = 2.5,
+    eps: float = 1e-4,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Supervise 2D fetal trans-ventricular lateral-ventricle segmentation strictly on the
+    illuminated 2D axial plane without corrupting unmeasured 3D V3/V4/total-volume heads.
+
+    Treats lateral ventricle foreground as union `P(LV-L) + P(LV-R)` across `full_logits`
+    and `vis_logits`, evaluated strictly within the 2D `brain_2d` mask at `z = slice_z`.
+    """
+    B = brain_2d.shape[0]
+    b_idx = torch.arange(B, device=brain_2d.device)
+
+    def _plane_loss(logits_3d: torch.Tensor) -> torch.Tensor:
+        # logits_3d: [B, 5, D, H, W] -> gather axial slice z along last dim W -> [B, 5, D, H]
+        plane = logits_3d[b_idx, :, :, :, slice_z].float()
+        probs = F.softmax(plane, dim=1)
+        p_lv = (probs[:, 1] + probs[:, 2]).clamp(1e-5, 1.0 - 1e-5)
+
+        m = brain_2d.float()
+        t = lv_2d.float() * m
+        pm = p_lv * m
+        inter = (pm * t).flatten(1).sum(dim=1)
+        denom = pm.flatten(1).sum(dim=1) + t.flatten(1).sum(dim=1)
+        dice_loss = (1.0 - (2.0 * inter + eps) / (denom + eps)).mean()
+
+        bce_map = -(pos_weight * t * torch.log(p_lv) + (1.0 - t) * torch.log(1.0 - p_lv))
+        bce_loss = (bce_map * m).sum() / m.sum().clamp(min=1.0)
+        return dice_loss + 0.5 * bce_loss
+
+    loss_full = _plane_loss(out["full_logits"])
+    loss_vis = _plane_loss(out["vis_logits"])
+    total = loss_full + 0.5 * loss_vis
+    stats = {
+        "loss": float(total.detach().item()),
+        "l_full": float(loss_full.detach().item()),
+        "l_vis": float(loss_vis.detach().item()),
+        "l_ds": 0.0,
+        "l_aux": 0.0,
+        "l_vol_nll": 0.0,
+        "l_seg_vol": 0.0,
+        "l_v3w": 0.0,
+        "l_kd": 0.0,
     }
     return total, stats
