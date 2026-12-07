@@ -31,8 +31,20 @@ from ultraoink.data.splits import build_zero_leakage_splits, save_split_manifest
 
 
 def _canonical_case_id(name: str) -> str:
-    m = re.search(r"(\d{3,4})", name)
-    return m.group(1) if m else name
+    # Handle ReMIND2Reg_0051_0000.nii.gz -> 0051 (first 3-4 digit group after prefix)
+    m = re.search(r"ReMIND2Reg_(\d{3,4})", name, re.IGNORECASE)
+    if m:
+        return m.group(1)
+    m2 = re.search(r"(\d{3,4})", name)
+    return m2.group(1) if m2 else name
+
+
+def _is_remind2reg_us(name: str) -> bool:
+    return bool(re.search(r"ReMIND2Reg_\d+_0000\.nii", name, re.IGNORECASE))
+
+
+def _is_remind2reg_mri(name: str) -> bool:
+    return bool(re.search(r"ReMIND2Reg_\d+_000[12]\.nii", name, re.IGNORECASE))
 
 
 def _normalize_us(us: np.ndarray, fov: np.ndarray) -> np.ndarray:
@@ -69,21 +81,25 @@ def main() -> None:
     mri_by_id: dict[str, Path] = {}
     for p in sorted(Path(args.mri_dir).rglob("*.nii*")):
         n = p.name.lower()
-        if "us" in n or "seg" in n or "mask" in n:
+        if "seg" in n or "mask" in n:
             continue
-        cid = _canonical_case_id(p.name)
-        # Prefer T1/ceT1 over T2 when multiple MRIs exist
-        if cid not in mri_by_id or "t1" in n:
-            mri_by_id[cid] = p
+        if _is_remind2reg_mri(p.name):
+            cid = _canonical_case_id(p.name)
+            # Prefer _0001 (ceT1) over _0002 (T2)
+            if cid not in mri_by_id or "_0001." in n:
+                mri_by_id[cid] = p
+        elif "us" not in n and not _is_remind2reg_us(p.name):
+            cid = _canonical_case_id(p.name)
+            if cid not in mri_by_id or "t1" in n:
+                mri_by_id[cid] = p
 
     us_files: list[tuple[str, Path]] = []
     for p in sorted(Path(args.us_dir).rglob("*.nii*")):
         n = p.name.lower()
-        if "us" not in n and "ultrasound" not in str(p).lower():
-            continue
         if "seg" in n or "mask" in n:
             continue
-        us_files.append((_canonical_case_id(p.name), p))
+        if _is_remind2reg_us(p.name) or "us" in n or "ultrasound" in str(p).lower():
+            us_files.append((_canonical_case_id(p.name), p))
 
     print(f"[{args.cohort}] Found segs={len(seg_by_id)}, mris={len(mri_by_id)}, us={len(us_files)}")
 
