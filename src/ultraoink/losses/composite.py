@@ -87,6 +87,42 @@ def vicreg_vc_loss(x: torch.Tensor, gamma: float = 1.0, max_samples: int = 2048)
     return l_var + 0.04 * l_cov
 
 
+def compute_latent_reg_loss(
+    x: torch.Tensor,
+    mode: str = "sigreg",
+    mask: torch.Tensor | None = None,
+    max_samples: int = 1024,
+) -> torch.Tensor:
+    """Unified JEPA / SegReg latent regularizer supporting LeJEPA SIGReg, VICReg (VCReg), or both.
+
+    When `mask` ([B, 1, D, H, W]) is provided for intermediate U-Net decoder feature maps (`SegReg`),
+    restricts token sampling to the illuminated ultrasound FOV so fine boundary features stay isotropic
+    and non-collapsed without background dilution.
+    """
+    if mode == "none":
+        return x.new_zeros((), dtype=torch.float32)
+    xf = x.float()
+    if xf.ndim > 2:
+        if mask is not None:
+            m = F.interpolate((mask > 0.15).float(), size=xf.shape[2:], mode="area") > 0.25
+            tok = xf.permute(0, *range(2, xf.ndim), 1)[m[:, 0]]
+            if tok.shape[0] < 16:
+                tok = xf.permute(0, *range(2, xf.ndim), 1).reshape(-1, xf.shape[1])
+        else:
+            tok = xf.permute(0, *range(2, xf.ndim), 1).reshape(-1, xf.shape[1])
+    else:
+        tok = xf
+    if mode == "sigreg":
+        return sigreg_epps_pulley_loss(tok, sketch_dim=64, max_samples=max_samples)
+    if mode == "vcreg":
+        return vicreg_vc_loss(tok, max_samples=max_samples)
+    if mode == "both":
+        return 0.65 * sigreg_epps_pulley_loss(tok, sketch_dim=64, max_samples=max_samples) + 0.35 * vicreg_vc_loss(
+            tok, max_samples=max_samples
+        )
+    raise ValueError(f"Unknown jepa_reg mode: {mode}")
+
+
 def weighted_multiclass_dice_loss(
     logits: torch.Tensor,
     target: torch.Tensor,
@@ -141,6 +177,8 @@ def compute_ultraoink_loss(
     w_distill: float = 0.30,
     w_deep_sup: float = 0.25,
     v3_boost: float = 1.0,
+    jepa_reg: str = "sigreg",
+    w_segreg_ms: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     device = vent_seg.device
     ce_weights = list(VENT_CE_WEIGHTS)
@@ -240,10 +278,21 @@ def compute_ultraoink_loss(
         # Weight visible tokens strongly (pixel grounding) + masked out-of-FOV tokens (anatomical completion)
         w_tok = 0.6 + 1.4 * fov_bot
         loss_jepa = (per_tok * w_tok).sum() / w_tok.sum().clamp(min=1.0)
-        # LeJEPA SIGReg (Epps-Pulley isotropic Gaussian regularization) + SegReg-style latent shaping:
-        # provably prevents representation collapse without brittle heuristics!
-        loss_sigreg = sigreg_epps_pulley_loss(out["brainid_feat"], sketch_dim=64)
-        loss_distill = loss_jepa + 0.12 * loss_sigreg
+        # LeJEPA SIGReg / VICReg (VCReg) bottleneck regularization: provably prevents collapse!
+        loss_reg = compute_latent_reg_loss(out["brainid_feat"], mode=jepa_reg, max_samples=2048)
+        loss_distill = loss_jepa + 0.12 * loss_reg
+
+    # 6b. Multi-Scale SegReg (Vaish et al. 2026): regularize intermediate U-Net decoder feature maps
+    # (`dec2_feat`, `dec1_feat`) inside the acoustically illuminated FOV for cross-domain US robustness!
+    loss_segreg_ms = vent_seg.new_zeros((), dtype=torch.float32)
+    if w_segreg_ms > 0.0 and jepa_reg != "none":
+        ms_terms = []
+        for k_ms in ("dec2_feat", "dec1_feat"):
+            fm = out.get(k_ms)
+            if fm is not None:
+                ms_terms.append(compute_latent_reg_loss(fm, mode=jepa_reg, mask=fov_mask, max_samples=1024))
+        if ms_terms:
+            loss_segreg_ms = sum(ms_terms) / float(len(ms_terms))
 
     total = (
         w_full_seg * loss_full
@@ -254,6 +303,7 @@ def compute_ultraoink_loss(
         + w_seg_vol * loss_seg_vol
         + w_v3_width * loss_v3_w
         + w_distill * loss_distill
+        + w_segreg_ms * loss_segreg_ms
     )
 
     stats = {
@@ -327,6 +377,8 @@ def compute_us_jepa_loss(
     fov_clean: torch.Tensor,
     fov_masked: torch.Tensor,
     temp: float = 1.5,
+    jepa_reg: str = "sigreg",
+    w_segreg_ms: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Self-supervised US-JEPA (SALT-style) objective on unlabeled real 3D ultrasound.
 
@@ -354,13 +406,22 @@ def compute_us_jepa_loss(
     kl_map = (t_prob * (torch.log(t_prob.clamp(min=1e-6)) - s_logp)).sum(dim=1, keepdim=True) * (temp * temp)
     l_cons = (kl_map * shared).sum() / shared.sum().clamp(min=1.0)
 
-    # Volume stability between clean real US and masked/perturbed real US + LeJEPA SIGReg on student latents!
+    # Volume stability between clean real US and masked/perturbed real US + LeJEPA SIGReg/VCReg/SegReg!
     l_vol = F.smooth_l1_loss(
         out_student["log_vol_mean"].float(), out_teacher["log_vol_mean"].detach().float(), beta=0.15
     )
-    l_sigreg = sigreg_epps_pulley_loss(out_student["brainid_feat"], sketch_dim=64)
+    l_sigreg = compute_latent_reg_loss(out_student["brainid_feat"], mode=jepa_reg, max_samples=2048)
+    l_ms = l_sigreg.new_zeros(())
+    if w_segreg_ms > 0.0 and jepa_reg != "none":
+        ms_t = [
+            compute_latent_reg_loss(out_student[k], mode=jepa_reg, mask=fov_masked, max_samples=1024)
+            for k in ("dec2_feat", "dec1_feat")
+            if out_student.get(k) is not None
+        ]
+        if ms_t:
+            l_ms = sum(ms_t) / float(len(ms_t))
 
-    total = l_jepa + 0.35 * l_cons + 0.20 * l_vol + 0.10 * l_sigreg
+    total = l_jepa + 0.35 * l_cons + 0.20 * l_vol + 0.10 * l_sigreg + w_segreg_ms * l_ms
     return total, {
         "loss": float(total.detach().item()),
         "l_jepa": float(l_jepa.detach().item()),

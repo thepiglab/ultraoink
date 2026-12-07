@@ -123,6 +123,7 @@ def simulate_ultrasound_batch(
     p_sparse_sweep: float = 0.25,
     p_single_plane: float = 0.0,
     p_craniotomy_window: float = 0.40,
+    p_tcs_window: float = 0.0,
     skull_hu: torch.Tensor | None = None,
     clinical_low_cnr: bool = False,
 ) -> dict[str, torch.Tensor]:
@@ -149,12 +150,25 @@ def simulate_ultrasound_batch(
     if window_ids is None:
         u = torch.rand(B, device=device)
         window_ids = torch.zeros(B, dtype=torch.long, device=device)
-        t1 = p_craniotomy_window
-        t2 = t1 + (1.0 - t1) * 0.42
-        t3 = t2 + (1.0 - t1) * 0.33
-        window_ids[u >= t1] = 1
-        window_ids[u >= t2] = 2
-        window_ids[u >= t3] = 3
+        if p_tcs_window > 0.0:
+            # Explicit adult transcranial temporal-bone window (wid=2) probability for bedside ED/ICU TCS!
+            p_tcs = min(max(float(p_tcs_window), 0.0), 0.85)
+            p_cran = min(float(p_craniotomy_window), 1.0 - p_tcs)
+            rem = max(1.0 - p_tcs - p_cran, 0.0)
+            t_tcs = p_tcs
+            t_cran = t_tcs + p_cran
+            t_font = t_cran + rem * 0.58
+            window_ids[u < t_tcs] = 2
+            window_ids[(u >= t_tcs) & (u < t_cran)] = 0
+            window_ids[(u >= t_cran) & (u < t_font)] = 1
+            window_ids[u >= t_font] = 3
+        else:
+            t1 = p_craniotomy_window
+            t2 = t1 + (1.0 - t1) * 0.42
+            t3 = t2 + (1.0 - t1) * 0.33
+            window_ids[u >= t1] = 1
+            window_ids[u >= t2] = 2
+            window_ids[u >= t3] = 3
 
     # 1. Domain-randomized acoustic lookup tables [B, 13]
     n_cls = len(_NOMINAL_Z)

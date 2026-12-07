@@ -747,6 +747,9 @@ def main() -> None:
     ap.add_argument("--w-full-seg", type=float, default=1.0, help="Full-brain completion seg loss weight")
     ap.add_argument("--w-vis-seg", type=float, default=0.35, help="In-FOV visible-only seg loss weight (use 2.0 in v0.7!)")
     ap.add_argument("--p-craniotomy", type=float, default=0.40, help="Craniotomy window prob (use 0.25 in v0.7 for wider clinical mix)")
+    ap.add_argument("--p-tcs", type=float, default=0.0, help="Explicit adult temporal-bone transcranial US (wid=2) probability (0=default mix)")
+    ap.add_argument("--jepa-reg", default="sigreg", choices=["sigreg", "vcreg", "both", "none"], help="JEPA latent regularizer: LeJEPA SIGReg, VICReg (VCReg), both, or none")
+    ap.add_argument("--w-segreg-ms", type=float, default=0.0, help="Multi-scale SegReg weight on intermediate U-Net decoder feature maps (e.g. 0.08)")
     ap.add_argument("--real-aligned-only", action="store_true", help="v0.7: supervise voxel loss ONLY on polarity-QC'd aligned real 3D US")
     ap.add_argument("--us-jepa-prob", type=float, default=0.0, help="v0.7: self-supervised US-JEPA (SALT) prob on ALL unlabeled real 3D US")
     ap.add_argument("--us-jepa-weight", type=float, default=0.35, help="Loss weight on self-supervised US-JEPA steps")
@@ -962,6 +965,8 @@ def main() -> None:
                         w_vis_seg=args.w_vis_seg,
                         w_distill=eff_w_distill if r_mri_feat is not None else 0.0,
                         v3_boost=args.v3_boost,
+                        jepa_reg=args.jepa_reg,
+                        w_segreg_ms=args.w_segreg_ms,
                     )
                     loss = loss_r + 0.25 * loss_r_mri
                 (loss / float(args.grad_accum)).backward()
@@ -988,7 +993,14 @@ def main() -> None:
                     with torch.no_grad():
                         out_jt = ema_model(j_us, j_fov, j_vox, mod_us_j)
                     out_js = model_run(j_us_s, j_fov_s, j_vox, mod_us_j)
-                    loss_j, st_j = compute_us_jepa_loss(out_js, out_jt, j_fov, j_fov_s)
+                    loss_j, st_j = compute_us_jepa_loss(
+                        out_js,
+                        out_jt,
+                        j_fov,
+                        j_fov_s,
+                        jepa_reg=args.jepa_reg,
+                        w_segreg_ms=args.w_segreg_ms,
+                    )
                     loss = args.us_jepa_weight * loss_j
                 (loss / float(args.grad_accum)).backward()
                 step_stats["loss"] = step_stats.get("loss", 0.0) + float(loss.detach().item()) / float(args.grad_accum)
@@ -1114,6 +1126,7 @@ def main() -> None:
                         p_sparse_sweep=args.p_sparse_sweep,
                         p_single_plane=args.p_single_plane,
                         p_craniotomy_window=args.p_craniotomy,
+                        p_tcs_window=args.p_tcs,
                         skull_hu=aug.get("skull_hu"),
                         clinical_low_cnr=args.clinical_low_cnr,
                     )
@@ -1165,6 +1178,8 @@ def main() -> None:
                         w_vis_seg=args.w_vis_seg,
                         w_distill=eff_w_distill,
                         v3_boost=args.v3_boost,
+                        jepa_reg=args.jepa_reg,
+                        w_segreg_ms=args.w_segreg_ms,
                     )
                     loss = loss_us + 0.35 * loss_mri
 

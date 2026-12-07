@@ -40,6 +40,9 @@ cd "${REPO_DIR}"
   --wide-zoom \
   --w-vis-seg 2.0 \
   --w-full-seg 0.60 \
+  --jepa-reg "${JEPA_REG:-sigreg}" \
+  --w-segreg-ms "${W_SEGREG_MS:-0.08}" \
+  --p-tcs "${P_TCS:-0.0}" \
   --v3-boost 1.4 \
   --real-aligned-only \
   --real-heavy-aug \

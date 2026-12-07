@@ -432,12 +432,14 @@ class UltraOink3D(nn.Module):
         x = self.up2(torch.cat([x, s2], dim=1))
         for blk in self.dec2:
             x = blk(x, cond)
+        dec2_feat = x
         ds2_logits = self.head_ds2(x) if self.head_ds2 is not None else None
 
         x = F.interpolate(x, size=s1.shape[2:], mode="trilinear", align_corners=False)
         x = self.up1(torch.cat([x, s1], dim=1))
         for blk in self.dec1:
             x = blk(x, cond)
+        dec1_feat = x
         ds1_logits = self.head_ds1(x) if self.head_ds1 is not None else None
 
         x = F.interpolate(x, size=s0.shape[2:], mode="trilinear", align_corners=False)
@@ -489,6 +491,8 @@ class UltraOink3D(nn.Module):
             "v3_width_mm": v3_width_mm,
             "brainid_feat": brainid_feat,
             "jepa_pred_feat": jepa_pred_feat,
+            "dec2_feat": dec2_feat,
+            "dec1_feat": dec1_feat,
         }
 
     def count_parameters(self) -> int:

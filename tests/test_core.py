@@ -181,8 +181,10 @@ def test_v07_coord_free_jepa_and_honest_metrics():
     out_t = model(img, fov_t, vox, torch.full((B,), 2, dtype=torch.long))  # CT modality=2!
     out_s = model(img * fov_m, fov_m, vox, torch.ones(B, dtype=torch.long))
     assert out_s["jepa_pred_feat"].shape == out_t["brainid_feat"].shape
-    l_jepa, st_j = compute_us_jepa_loss(out_s, out_t, fov_t, fov_m)
-    assert torch.isfinite(l_jepa) and st_j["l_jepa"] >= 0.0 and st_j["l_sigreg"] >= 0.0
+    assert "dec2_feat" in out_s and "dec1_feat" in out_s
+    for reg_mode in ("sigreg", "vcreg", "both"):
+        l_jepa, st_j = compute_us_jepa_loss(out_s, out_t, fov_t, fov_m, jepa_reg=reg_mode, w_segreg_ms=0.08)
+        assert torch.isfinite(l_jepa) and st_j["l_jepa"] >= 0.0 and st_j["l_sigreg"] >= 0.0
     # Verify SIGReg penalizes collapsed constant embeddings much higher than N(0, I)!
     z_gauss = torch.randn(512, 32)
     z_collapsed = torch.zeros(512, 32)
