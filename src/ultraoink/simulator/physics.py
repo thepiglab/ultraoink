@@ -33,11 +33,12 @@ import torch.nn.functional as F
 
 WINDOW_NAMES = ("craniotomy", "transfontanellar", "temporal_tcs", "fetal_thin_skull")
 
-# Nominal acoustic properties per class (0..11):
-# 0:Air, 1:LV-L, 2:LV-R, 3:V3, 4:V4, 5:Choroid/IVH, 6:Thalami, 7:BS+CB, 8:WM, 9:GM, 10:Falx/ExtCSF, 11:Skull
-_NOMINAL_Z = (0.0004, 1.49, 1.49, 1.49, 1.49, 1.67, 1.56, 1.60, 1.57, 1.61, 1.78, 6.20)
-_NOMINAL_ALPHA = (0.05, 0.002, 0.002, 0.002, 0.002, 0.45, 0.58, 0.68, 0.62, 0.56, 0.40, 13.5)
-_NOMINAL_SCATTER = (0.00, 0.015, 0.015, 0.015, 0.015, 0.88, 0.34, 0.48, 0.38, 0.46, 0.85, 0.95)
+# Nominal acoustic properties per class (0..12):
+# 0:Air, 1:LV-L, 2:LV-R, 3:V3, 4:V4, 5:Choroid/IVH/Mass, 6:Thalami, 7:BS+CB,
+# 8:WM, 9:GM, 10:Falx/Tentorium/Sulcal, 11:Skull, 12:Non-Vent Anechoic Fluid (Cavity/Cyst)
+_NOMINAL_Z = (0.0004, 1.49, 1.49, 1.49, 1.49, 1.67, 1.56, 1.60, 1.57, 1.61, 1.78, 6.20, 1.49)
+_NOMINAL_ALPHA = (0.05, 0.002, 0.002, 0.002, 0.002, 0.45, 0.58, 0.68, 0.62, 0.56, 0.40, 13.5, 0.003)
+_NOMINAL_SCATTER = (0.00, 0.015, 0.015, 0.015, 0.015, 0.88, 0.34, 0.48, 0.38, 0.46, 0.85, 0.95, 0.020)
 
 
 def _orthonormal_basis(axis: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -129,19 +130,23 @@ def simulate_ultrasound_batch(
         window_ids[u >= t2] = 2
         window_ids[u >= t3] = 3
 
-    # 1. Domain-randomized acoustic lookup tables [B, 12]
+    # 1. Domain-randomized acoustic lookup tables [B, 13]
+    n_cls = len(_NOMINAL_Z)
     base_z = torch.tensor(_NOMINAL_Z, device=device, dtype=dtype).unsqueeze(0).expand(B, -1)
     base_a = torch.tensor(_NOMINAL_ALPHA, device=device, dtype=dtype).unsqueeze(0).expand(B, -1)
     base_s = torch.tensor(_NOMINAL_SCATTER, device=device, dtype=dtype).unsqueeze(0).expand(B, -1)
 
-    z_lut = base_z * (0.94 + 0.12 * torch.rand(B, 12, device=device))
-    # Keep CSF impedance strictly ~1.49 and low scatter, while slightly varying parenchymal/choroid contrast
+    z_lut = base_z * (0.94 + 0.12 * torch.rand(B, n_cls, device=device))
+    # Keep CSF & non-ventricular cavity impedance strictly ~1.49 and low scatter
     z_lut[:, 1:5] = 1.49
-    a_lut = base_a * (0.75 + 0.55 * torch.rand(B, 12, device=device))
+    z_lut[:, 12] = 1.49
+    a_lut = base_a * (0.75 + 0.55 * torch.rand(B, n_cls, device=device))
     a_lut[:, 1:5] = 0.002 + 0.003 * torch.rand(B, 4, device=device)
-    s_lut = (base_s * (0.70 + 0.65 * torch.rand(B, 12, device=device))).clamp(0.0, 1.2)
-    # Tiny intraventricular reverberation/clutter floor in CSF
+    a_lut[:, 12] = 0.002 + 0.006 * torch.rand(B, device=device)
+    s_lut = (base_s * (0.70 + 0.65 * torch.rand(B, n_cls, device=device))).clamp(0.0, 1.2)
+    # Tiny intraventricular/cavity reverberation/clutter floor in fluid
     s_lut[:, 1:5] = 0.005 + 0.045 * torch.rand(B, 4, device=device)
+    s_lut[:, 12] = 0.008 + 0.060 * torch.rand(B, device=device)
 
     # Modify skull acoustic transparency per window:
     # Craniotomy/transfontanellar remove skull along entry aperture; fetal has thin translucent skull;
@@ -160,7 +165,7 @@ def simulate_ultrasound_batch(
     a_lut[:, 11] = a_lut[:, 11] * skull_atten_scale
 
     # Gather 3D acoustic parameter volumes [B, 1, D, H, W]
-    seg_flat = acoustic_seg.clamp(0, 11).view(B, -1)
+    seg_flat = acoustic_seg.clamp(0, n_cls - 1).view(B, -1)
     Z_vol = torch.gather(z_lut, 1, seg_flat).view(B, 1, D, H, W)
     A_vol = torch.gather(a_lut, 1, seg_flat).view(B, 1, D, H, W)
     S_vol = torch.gather(s_lut, 1, seg_flat).view(B, 1, D, H, W)
@@ -319,14 +324,30 @@ def simulate_ultrasound_batch(
     eff_energy = (trans * tgc_gain).clamp(0.0, 2.5)
 
     # 5. Correlated Complex Speckle Field + Directional Specular Reflection
-    # Higher lateral blur for low-frequency adult temporal window (1.5-2.5 MHz phase aberration!)
+    # Per-sample continuous PSF grain mixing (covers 1.5 MHz low-freq TCS through 10 MHz neonatal probes!)
     speckle_re = torch.randn(B, 1, n_r, n_el, n_az, device=device)
     speckle_im = torch.randn(B, 1, n_r, n_el, n_az, device=device)
-    # Apply moderate PSF for general windows + extra lateral blur for temporal TCS
-    env_fine = _convolve_polar_psf(speckle_re, speckle_im, blur_lat=0.95)
-    env_coarse = _convolve_polar_psf(speckle_re, speckle_im, blur_lat=1.85)
-    is_tcs = (window_ids == 2).view(B, 1, 1, 1, 1).float()
-    speckle_env = (1.0 - is_tcs) * env_fine + is_tcs * env_coarse
+    env_fine = _convolve_polar_psf(speckle_re, speckle_im, blur_lat=0.75)
+    env_med = _convolve_polar_psf(speckle_re, speckle_im, blur_lat=1.25)
+    env_coarse = _convolve_polar_psf(speckle_re, speckle_im, blur_lat=2.05)
+
+    is_tcs = (window_ids == 2).float()
+    # Random per-sample grain blend weight in [0, 1] (shifted coarser for temporal bone TCS)
+    grain_u = (torch.rand(B, device=device) * (1.0 - 0.35 * is_tcs) + 0.50 * is_tcs).clamp(0.0, 1.0)
+    w_f = (1.0 - 2.0 * grain_u).clamp(0.0, 1.0).view(B, 1, 1, 1, 1)
+    w_c = (2.0 * grain_u - 1.0).clamp(0.0, 1.0).view(B, 1, 1, 1, 1)
+    w_m = (1.0 - w_f - w_c).clamp(0.0, 1.0)
+    speckle_env = w_f * env_fine + w_m * env_med + w_c * env_coarse
+
+    # Random angular acoustic coupling dropout wedges (simulating partial probe contact / bone edges)
+    do_drop = torch.rand(B, device=device) < 0.30
+    if do_drop.any():
+        az_idx = torch.linspace(-1.0, 1.0, n_az, device=device).view(1, 1, 1, n_az)
+        for b in torch.where(do_drop)[0].tolist():
+            c_az = float(torch.empty(1).uniform_(-0.9, 0.9).item())
+            w_az = float(torch.empty(1).uniform_(0.08, 0.25).item())
+            drop_atten = 1.0 - 0.85 * torch.exp(-0.5 * ((az_idx - c_az) / w_az) ** 2)
+            eff_energy[b] = eff_energy[b] * drop_atten
 
     # Depth-dependent near-field reverberation / clutter (especially fetal & temporal)
     reverb_strength = (0.04 + 0.14 * torch.rand(B, device=device)).view(B, 1, 1, 1, 1)

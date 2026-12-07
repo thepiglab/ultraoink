@@ -38,9 +38,12 @@ class UltraOinkConfig:
     head_dim: int = 32
     num_vent_classes: int = 5
     num_anchor_classes: int = 3
-    use_mirror_fusion: bool = True
+    use_mirror_fusion: bool = False
     use_bottleneck_attn: bool = True
     use_aux_anchors: bool = True
+    use_deep_supervision: bool = False
+    use_large_kernel: bool = False
+    use_fourier_pos: bool = False
     dropout: float = 0.0
 
     @property
@@ -88,10 +91,16 @@ class ResBlock3d(nn.Module):
         out_ch: int,
         cond_dim: int,
         res_scale: float = 1.0,
+        large_kernel: bool = False,
     ) -> None:
         super().__init__()
         self.norm1 = RMSNorm3d(in_ch)
         self.conv1 = nn.Conv3d(in_ch, out_ch, kernel_size=3, padding=1, bias=False)
+        self.dw5 = (
+            nn.Conv3d(out_ch, out_ch, kernel_size=5, padding=2, groups=out_ch, bias=False)
+            if large_kernel
+            else None
+        )
         self.norm2 = RMSNorm3d(out_ch)
         self.conv2 = nn.Conv3d(out_ch, out_ch, kernel_size=3, padding=1, bias=False)
         self.se = SqueezeExcite3d(out_ch)
@@ -105,6 +114,8 @@ class ResBlock3d(nn.Module):
 
     def forward(self, x: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
         h = self.conv1(F.silu(self.norm1(x)))
+        if self.dw5 is not None:
+            h = h + self.dw5(h)
         gamma, beta = self.film(cond).chunk(2, dim=-1)
         h = self.norm2(h) * (1.0 + gamma.view(x.shape[0], -1, 1, 1, 1)) + beta.view(x.shape[0], -1, 1, 1, 1)
         h = self.se(self.conv2(F.silu(h)))
@@ -185,19 +196,21 @@ class UltraOink3D(nn.Module):
         rscale = 1.0 / math.sqrt(max(2.0, float(total_blocks)))
 
         # Encoder stages
-        self.enc0 = nn.ModuleList([ResBlock3d(c0, c0, cond_dim, rscale) for _ in range(b0)])
+        lk = cfg.use_large_kernel
+        self.enc0 = nn.ModuleList([ResBlock3d(c0, c0, cond_dim, rscale, large_kernel=lk) for _ in range(b0)])
         self.down1 = nn.Conv3d(c0, c1, kernel_size=2, stride=2, bias=False)
-        self.enc1 = nn.ModuleList([ResBlock3d(c1, c1, cond_dim, rscale) for _ in range(b1)])
+        self.enc1 = nn.ModuleList([ResBlock3d(c1, c1, cond_dim, rscale, large_kernel=lk) for _ in range(b1)])
         self.down2 = nn.Conv3d(c1, c2, kernel_size=2, stride=2, bias=False)
-        self.enc2 = nn.ModuleList([ResBlock3d(c2, c2, cond_dim, rscale) for _ in range(b2)])
+        self.enc2 = nn.ModuleList([ResBlock3d(c2, c2, cond_dim, rscale, large_kernel=lk) for _ in range(b2)])
         self.mirror2 = BilateralMirrorFuse3d(c2) if cfg.use_mirror_fusion else nn.Identity()
 
         self.down3 = nn.Conv3d(c2, c3, kernel_size=2, stride=2, bias=False)
-        self.enc3 = nn.ModuleList([ResBlock3d(c3, c3, cond_dim, rscale) for _ in range(b3)])
+        self.enc3 = nn.ModuleList([ResBlock3d(c3, c3, cond_dim, rscale, large_kernel=lk) for _ in range(b3)])
         self.mirror3 = BilateralMirrorFuse3d(c3) if cfg.use_mirror_fusion else nn.Identity()
 
-        # Global 3D Bottleneck Attention (with 3D sinusoidal position projection)
-        self.bot_pos_proj = nn.Linear(3, c3, bias=False)
+        # Global 3D Bottleneck Attention (with optional 4-octave 3D Fourier physical coords)
+        pos_in_dim = 3 + 3 * 2 * 4 if cfg.use_fourier_pos else 3
+        self.bot_pos_proj = nn.Linear(pos_in_dim, c3, bias=False)
         if cfg.use_bottleneck_attn and cfg.bottleneck_layers > 0:
             self.bot_attn = nn.ModuleList(
                 [BottleneckTransformerBlock(c3, cfg.head_dim, rscale) for _ in range(cfg.bottleneck_layers)]
@@ -209,18 +222,20 @@ class UltraOink3D(nn.Module):
 
         # Decoder stages (trilinear 2x upsample + skip concat)
         self.up2 = nn.Conv3d(c3 + c2, c2, kernel_size=1, bias=False)
-        self.dec2 = nn.ModuleList([ResBlock3d(c2, c2, cond_dim, rscale) for _ in range(b2)])
+        self.dec2 = nn.ModuleList([ResBlock3d(c2, c2, cond_dim, rscale, large_kernel=lk) for _ in range(b2)])
 
         self.up1 = nn.Conv3d(c2 + c1, c1, kernel_size=1, bias=False)
-        self.dec1 = nn.ModuleList([ResBlock3d(c1, c1, cond_dim, rscale) for _ in range(b1)])
+        self.dec1 = nn.ModuleList([ResBlock3d(c1, c1, cond_dim, rscale, large_kernel=lk) for _ in range(b1)])
 
         self.up0 = nn.Conv3d(c1 + c0, c0, kernel_size=1, bias=False)
-        self.dec0 = nn.ModuleList([ResBlock3d(c0, c0, cond_dim, rscale) for _ in range(b0)])
+        self.dec0 = nn.ModuleList([ResBlock3d(c0, c0, cond_dim, rscale, large_kernel=lk) for _ in range(b0)])
 
         self.out_norm = RMSNorm3d(c0)
         self.head_full = nn.Conv3d(c0, cfg.num_vent_classes, kernel_size=1)
         self.head_vis = nn.Conv3d(c0, cfg.num_vent_classes, kernel_size=1)
         self.head_aux = nn.Conv3d(c0, cfg.num_anchor_classes, kernel_size=1) if cfg.use_aux_anchors else None
+        self.head_ds2 = nn.Conv3d(c2, cfg.num_vent_classes, kernel_size=1) if cfg.use_deep_supervision else None
+        self.head_ds1 = nn.Conv3d(c1, cfg.num_vent_classes, kernel_size=1) if cfg.use_deep_supervision else None
 
         # Physics-coupled probabilistic volume calibration & 3rd-ventricle width head
         # Input: pooled bottleneck [c3] + global fov stats [2] + log(V_seg + 0.1) [5] + log(voxel_mm) [1]
@@ -241,7 +256,7 @@ class UltraOink3D(nn.Module):
         m = self.cfg.width_mult
         for name, mod in self.named_modules():
             if isinstance(mod, (nn.Conv3d, nn.Linear)):
-                if mod is self.head_full or mod is self.head_vis or mod is self.head_aux:
+                if mod in (self.head_full, self.head_vis, self.head_aux, self.head_ds1, self.head_ds2):
                     # muP readout scaling: init std ~ 1 / sqrt(fan_in) * m^(-0.5)
                     nn.init.normal_(mod.weight, mean=0.0, std=0.02 / math.sqrt(max(m, 0.25)))
                     if mod.bias is not None:
@@ -278,6 +293,7 @@ class UltraOink3D(nn.Module):
                 name.startswith("head_full")
                 or name.startswith("head_vis")
                 or name.startswith("head_aux")
+                or name.startswith("head_ds")
                 or name.startswith("vol_mlp.2")
                 or name.startswith("brainid_proj")
             ):
@@ -343,7 +359,17 @@ class UltraOink3D(nn.Module):
         if len(self.bot_attn) > 0:
             tokens = x.flatten(2).transpose(1, 2)  # [B, N, C3]
             b_coords = self._build_physical_coords(B, bd, bh, bw, voxel_mm * 8.0, device, dtype)
-            b_pos = self.bot_pos_proj(b_coords.flatten(2).transpose(1, 2))
+            b_xyz = b_coords.flatten(2).transpose(1, 2)  # [B, N, 3]
+            if self.cfg.use_fourier_pos:
+                feats = [b_xyz]
+                for oct_k in range(4):
+                    freq = math.pi * (2.0 ** oct_k)
+                    feats.append(torch.sin(b_xyz * freq))
+                    feats.append(torch.cos(b_xyz * freq))
+                b_pos_in = torch.cat(feats, dim=-1)
+            else:
+                b_pos_in = b_xyz
+            b_pos = self.bot_pos_proj(b_pos_in)
             tokens = tokens + b_pos
             for tblk in self.bot_attn:
                 tokens = tblk(tokens)
@@ -358,11 +384,13 @@ class UltraOink3D(nn.Module):
         x = self.up2(torch.cat([x, s2], dim=1))
         for blk in self.dec2:
             x = blk(x, cond)
+        ds2_logits = self.head_ds2(x) if self.head_ds2 is not None else None
 
         x = F.interpolate(x, size=s1.shape[2:], mode="trilinear", align_corners=False)
         x = self.up1(torch.cat([x, s1], dim=1))
         for blk in self.dec1:
             x = blk(x, cond)
+        ds1_logits = self.head_ds1(x) if self.head_ds1 is not None else None
 
         x = F.interpolate(x, size=s0.shape[2:], mode="trilinear", align_corners=False)
         x = self.up0(torch.cat([x, s0], dim=1))
@@ -394,7 +422,7 @@ class UltraOink3D(nn.Module):
         )
         vol_raw = self.vol_mlp(vol_in.to(dtype)).float()
         # Bounded residual calibration around exact integrated soft-mask volume
-        log_vol_delta = 1.5 * torch.tanh(vol_raw[:, 0:5] / 1.5)
+        log_vol_delta = 1.8 * torch.tanh(vol_raw[:, 0:5] / 1.8)
         log_vol_mean = log_seg_vols + log_vol_delta
         log_vol_logvar = vol_raw[:, 5:10].clamp(min=-6.0, max=2.5)
         pred_vol_ml = (torch.exp(log_vol_mean) - 0.1).clamp(min=0.0)
@@ -404,6 +432,8 @@ class UltraOink3D(nn.Module):
             "full_logits": full_logits,
             "vis_logits": vis_logits,
             "aux_logits": aux_logits,
+            "ds1_logits": ds1_logits,
+            "ds2_logits": ds2_logits,
             "seg_vol_ml": seg_vols_5,
             "pred_vol_ml": pred_vol_ml,
             "log_vol_mean": log_vol_mean,

@@ -4,8 +4,10 @@
 Trains one single UltraOink3D model across:
   - Real 3D brain MRI volumes (modality_id=0, full FOV -> MRI-grade individual ventricle volumetry)
   - On-the-fly GPU physics-simulated multi-window 3D/sweep ultrasound (modality_id=1) paired
-    with exact post-warp MRI ground-truth masks, volumes (mL), 3rd-ventricle widths (mm), and
-    optional BrainID cross-modal feature distillation from the exact same brain's MRI forward pass!
+    with exact post-warp MRI ground-truth masks, volumes (mL), 3rd-ventricle widths (mm),
+    optional arbitrary local probe-FOV cropping (mimicking clinical 110-160mm 3D US crops),
+    synthetic surgical resection cavities / IVH clots, and BrainID cross-modal MRI->US
+    feature distillation.
 
 Strict Zero-Leakage Protocol:
   - Training reads strictly `split == 'train'`.
@@ -17,6 +19,7 @@ Strict Zero-Leakage Protocol:
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import math
 import time
@@ -26,10 +29,9 @@ from typing import Any
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
-from ultraoink.data.pathology import apply_procedural_pathology_batch
+from ultraoink.data.pathology import apply_local_fov_crop_batch, apply_procedural_pathology_batch
 from ultraoink.data.splits import load_split_manifest
 from ultraoink.eval.metrics import compute_dice_per_class, summarize_volume_predictions
 from ultraoink.losses.composite import compute_ultraoink_loss
@@ -86,6 +88,28 @@ def _cosine_lr_factor(step: int, warmup_steps: int, total_steps: int, min_ratio:
     return min_ratio + 0.5 * (1.0 - min_ratio) * (1.0 + math.cos(math.pi * prog))
 
 
+def _compute_in_box_vols(vent_seg: torch.Tensor, voxel_mm: torch.Tensor) -> torch.Tensor:
+    scale_ml = (voxel_mm.float() ** 3) / 1000.0
+    vols = torch.stack(
+        [
+            (vent_seg == 1).flatten(1).sum(dim=1).float() * scale_ml,
+            (vent_seg == 2).flatten(1).sum(dim=1).float() * scale_ml,
+            (vent_seg == 3).flatten(1).sum(dim=1).float() * scale_ml,
+            (vent_seg == 4).flatten(1).sum(dim=1).float() * scale_ml,
+        ],
+        dim=1,
+    )
+    return torch.cat([vols, vols.sum(dim=1, keepdim=True)], dim=1)
+
+
+@torch.no_grad()
+def _update_ema(ema_model: UltraOink3D, model: UltraOink3D, decay: float) -> None:
+    for p_ema, p in zip(ema_model.parameters(), model.parameters()):
+        p_ema.lerp_(p.detach(), 1.0 - decay)
+    for b_ema, b in zip(ema_model.buffers(), model.buffers()):
+        b_ema.copy_(b)
+
+
 @torch.no_grad()
 def evaluate_validation(
     model: UltraOink3D,
@@ -102,14 +126,9 @@ def evaluate_validation(
         torch.cuda.manual_seed_all(eval_seed)
 
     results: dict[str, Any] = {}
-
-    # 1. MRI mode (full FOV = 1.0)
     mri_tv, mri_pv, mri_lm, mri_lv, mri_tw, mri_pw, mri_dice = [], [], [], [], [], [], []
-    # 2. Multi-window Ultrasound mode (deterministic cycle across all 4 windows)
     us_tv, us_pv, us_lm, us_lv, us_tw, us_pw, us_dice = [], [], [], [], [], [], []
-    per_win: dict[int, dict[str, list]] = {
-        w: {"tv": [], "pv": [], "dice": []} for w in range(4)
-    }
+    per_win: dict[int, dict[str, list]] = {w: {"tv": [], "pv": [], "dice": []} for w in range(4)}
 
     sample_idx = 0
     for mri, ac, vent, _anc, vox, vols, v3w in val_loader:
@@ -121,7 +140,6 @@ def evaluate_validation(
         vols = vols.to(device, non_blocking=True)
         v3w = v3w.to(device, non_blocking=True)
 
-        # MRI pass
         ones_fov = torch.ones_like(mri)
         mod_mri = torch.zeros(B, dtype=torch.long, device=device)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
@@ -138,7 +156,6 @@ def evaluate_validation(
         mri_tw.append(v3w.cpu().numpy())
         mri_pw.append(out_mri["v3_width_mm"].cpu().numpy())
 
-        # Deterministic multi-window US pass
         wids = torch.tensor([(sample_idx + b) % 4 for b in range(B)], dtype=torch.long, device=device)
         sim = simulate_ultrasound_batch(mri, ac, vox, window_ids=wids, p_sparse_sweep=0.0)
         mod_us = torch.ones(B, dtype=torch.long, device=device)
@@ -206,12 +223,12 @@ def evaluate_real_paired_us(
     device: torch.device,
     allow_locked_test: bool = False,
 ) -> dict[str, Any]:
-    """Evaluate zero-shot (or adapted) real 3D ultrasound -> MRI ventricle volume accuracy."""
+    """Evaluate zero-shot real 3D ultrasound -> MRI ventricle volume accuracy."""
     recs = load_split_manifest(real_manifest_path, split=split, allow_locked_test=allow_locked_test)
     if not recs:
         return {"n_scans": 0}
     model.eval()
-    tvs, pvs, lms, lvs, tws, pws, dices = [], [], [], [], [], [], []
+    tvs, pvs, lms, lvs, tws, pws, dices, vis_dices = [], [], [], [], [], [], [], []
     for r in recs:
         z = np.load(real_us_dir / r["npz_rel"])
         us = torch.from_numpy(z["us"].astype(np.float32)).unsqueeze(0).unsqueeze(0).to(device)
@@ -228,9 +245,12 @@ def evaluate_real_paired_us(
         pws.append(float(out["v3_width_mm"][0].item()))
         if "vent_seg" in z:
             pred_cls = out["full_logits"][0].argmax(dim=0).cpu().numpy()
-            dices.append(compute_dice_per_class(pred_cls, z["vent_seg"]))
+            true_cls = z["vent_seg"]
+            dices.append(compute_dice_per_class(pred_cls, true_cls))
+            in_fov = z["fov_mask"] > 0.5
+            vis_dices.append(compute_dice_per_class(np.where(in_fov, pred_cls, 0), np.where(in_fov, true_cls, 0)))
     model.train()
-    return summarize_volume_predictions(
+    res = summarize_volume_predictions(
         np.stack(tvs),
         np.stack(pvs),
         np.stack(lms),
@@ -239,6 +259,11 @@ def evaluate_real_paired_us(
         np.array(pws, dtype=np.float32),
         dices if dices else None,
     )
+    if vis_dices:
+        res["vis_fov_dice"] = {
+            k: float(np.mean([r[k] for r in vis_dices])) for k in ("lv_left", "lv_right", "v3", "v4", "mean4")
+        }
+    return res
 
 
 def main() -> None:
@@ -252,24 +277,32 @@ def main() -> None:
     # Architecture / muP
     ap.add_argument("--width-mult", type=float, default=1.0)
     ap.add_argument("--blocks", default="2,2,2,2")
-    ap.add_argument("--bottleneck-layers", type=int, default=2)
-    ap.add_argument("--no-mirror", action="store_true")
+    ap.add_argument("--bottleneck-layers", type=int, default=4)
+    ap.add_argument("--use-mirror", action="store_true", help="Enable bilateral mirror fusion (off by default in v0.2)")
     ap.add_argument("--no-attn", action="store_true")
     ap.add_argument("--no-aux", action="store_true")
+    ap.add_argument("--deep-supervision", action="store_true")
+    ap.add_argument("--large-kernel", action="store_true")
+    ap.add_argument("--fourier-pos", action="store_true")
     # Optimization
     ap.add_argument("--optimizer", default="muon", choices=["muon", "cautious_muon", "normuon", "adamw"])
-    ap.add_argument("--lr", type=float, default=1.5e-3)
+    ap.add_argument("--lr", type=float, default=3.0e-3)
     ap.add_argument("--weight-decay", type=float, default=0.01)
-    ap.add_argument("--steps", type=int, default=2500)
-    ap.add_argument("--warmup-steps", type=int, default=150)
+    ap.add_argument("--steps", type=int, default=6000)
+    ap.add_argument("--warmup-steps", type=int, default=250)
     ap.add_argument("--batch-size", type=int, default=8)
-    ap.add_argument("--eval-every", type=int, default=250)
+    ap.add_argument("--grad-accum", type=int, default=1)
+    ap.add_argument("--eval-every", type=int, default=500)
     ap.add_argument("--grad-clip", type=float, default=2.0)
+    ap.add_argument("--ema-decay", type=float, default=0.995, help="Single-model EMA weight decay (0 disables)")
     # Cross-modal & physics knobs
-    ap.add_argument("--p-mri-only", type=float, default=0.20, help="Fraction of batches run purely in MRI mode")
-    ap.add_argument("--w-distill", type=float, default=0.35, help="BrainID MRI->US latent distillation weight")
+    ap.add_argument("--p-mri-only", type=float, default=0.18)
+    ap.add_argument("--w-distill", type=float, default=0.45)
+    ap.add_argument("--kd-warmup-steps", type=int, default=400)
     ap.add_argument("--p-hydrocephalus", type=float, default=0.55)
     ap.add_argument("--p-ivh-clot", type=float, default=0.25)
+    ap.add_argument("--p-cavity", type=float, default=0.25)
+    ap.add_argument("--p-local-crop", type=float, default=0.35)
     ap.add_argument("--p-sparse-sweep", type=float, default=0.25)
     ap.add_argument("--compile", action="store_true")
     ap.add_argument("--seed", type=int, default=20261206)
@@ -300,18 +333,24 @@ def main() -> None:
         width_mult=args.width_mult,
         blocks_per_stage=(blocks[0], blocks[1], blocks[2], blocks[3]),
         bottleneck_layers=args.bottleneck_layers,
-        use_mirror_fusion=not args.no_mirror,
+        use_mirror_fusion=args.use_mirror,
         use_bottleneck_attn=not args.no_attn,
         use_aux_anchors=not args.no_aux,
+        use_deep_supervision=args.deep_supervision,
+        use_large_kernel=args.large_kernel,
+        use_fourier_pos=args.fourier_pos,
     )
     model = UltraOink3D(cfg).to(device)
+    ema_model = copy.deepcopy(model).eval() if args.ema_decay > 0.0 else None
     n_params = model.count_parameters()
-    print(f"[{args.run_name}] UltraOink3D channels={cfg.channels} params={n_params:,} ({n_params/1e6:.2f}M) opt={args.optimizer} lr={args.lr} wm={args.width_mult}")
+    eff_bs = args.batch_size * args.grad_accum
+    print(
+        f"[{args.run_name}] UltraOink3D channels={cfg.channels} params={n_params:,} ({n_params/1e6:.2f}M) "
+        f"opt={args.optimizer} lr={args.lr} wm={args.width_mult} eff_bs={eff_bs} ema={args.ema_decay} "
+        f"ds={args.deep_supervision} lk={args.large_kernel} fp={args.fourier_pos} crop={args.p_local_crop}"
+    )
 
-    if args.compile and device.type == "cuda":
-        model_run = torch.compile(model)
-    else:
-        model_run = model
+    model_run = torch.compile(model) if (args.compile and device.type == "cuda") else model
 
     opts = build_mup_optimizers(
         model,
@@ -342,160 +381,202 @@ def main() -> None:
     running_n = 0
 
     for step in range(1, args.steps + 1):
-        try:
-            mri, ac, vent, anc, vox, _vols, _v3w = next(train_iter)
-        except StopIteration:
-            train_iter = iter(train_loader)
-            mri, ac, vent, anc, vox, _vols, _v3w = next(train_iter)
-
         lr_fac = _cosine_lr_factor(step - 1, args.warmup_steps, args.steps)
         for opt in opts:
             for g in opt.param_groups:
                 g["lr"] = g["base_lr"] * lr_fac
 
-        mri = mri.to(device, non_blocking=True)
-        ac = ac.to(device, non_blocking=True)
-        vent = vent.to(device, non_blocking=True)
-        anc = anc.to(device, non_blocking=True)
-        vox = vox.to(device, non_blocking=True)
-        B = mri.shape[0]
-
-        # On-the-fly procedural hydrocephalus / IVH / lifespan pathology warping
-        aug = apply_procedural_pathology_batch(
-            mri,
-            ac,
-            vent,
-            anc,
-            vox,
-            p_hydrocephalus=args.p_hydrocephalus,
-            p_ivh_clot=args.p_ivh_clot,
-        )
-
-        # Modality contrast jitter on MRI (simulates T1/T2/FLAIR contrast diversity!)
-        mri_aug = aug["mri"]
-        if torch.rand(1).item() < 0.35:
-            # Random gamma / inversion to achieve SynthSeg-like MRI contrast invariance
-            gamma = torch.empty(B, 1, 1, 1, 1, device=device).uniform_(0.6, 1.7)
-            mri_aug = mri_aug.clamp(0.0, 1.0).pow(gamma)
-            if torch.rand(1).item() < 0.25:
-                mri_aug = (1.0 - mri_aug) * (aug["acoustic_seg"] > 0).unsqueeze(1).float()
+        # Smooth BrainID KD warmup so US branch distills from converged MRI representations
+        kd_scale = min(1.0, float(step) / float(max(1, args.kd_warmup_steps))) if args.kd_warmup_steps > 0 else 1.0
+        eff_w_distill = args.w_distill * kd_scale
 
         for opt in opts:
             opt.zero_grad(set_to_none=True)
 
-        mri_only = float(torch.rand(1).item()) < args.p_mri_only
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
-            if mri_only:
-                fov = torch.ones_like(mri_aug)
-                mod_id = torch.zeros(B, dtype=torch.long, device=device)
-                out = model_run(mri_aug, fov, aug["voxel_mm"], mod_id)
-                loss, st = compute_ultraoink_loss(
-                    out,
-                    aug["vent_seg"],
-                    fov,
-                    aug["volumes_ml"],
-                    aug["v3_width_mm"],
-                    anchors=aug["anchors"],
-                    w_distill=0.0,
-                )
-            else:
-                # Joint Cross-Modal Step:
-                #   1. Run clean MRI pass (half weight) to train MRI precision + generate stop-grad BrainID teacher features!
-                #   2. Render physics-accurate multi-window 3D/sweep US of the EXACT same warped brain!
-                #   3. Train US forward pass with full 3D completion + BrainID MRI->US latent distillation!
-                fov_mri = torch.ones_like(mri_aug)
-                mod_mri = torch.zeros(B, dtype=torch.long, device=device)
-                if args.w_distill > 0.0:
-                    out_mri = model_run(mri_aug, fov_mri, aug["voxel_mm"], mod_mri)
-                    loss_mri, _ = compute_ultraoink_loss(
-                        out_mri,
+        step_stats: dict[str, float] = {}
+        for _micro in range(args.grad_accum):
+            try:
+                mri, ac, vent, anc, vox, _vols, _v3w = next(train_iter)
+            except StopIteration:
+                train_iter = iter(train_loader)
+                mri, ac, vent, anc, vox, _vols, _v3w = next(train_iter)
+
+            mri = mri.to(device, non_blocking=True)
+            ac = ac.to(device, non_blocking=True)
+            vent = vent.to(device, non_blocking=True)
+            anc = anc.to(device, non_blocking=True)
+            vox = vox.to(device, non_blocking=True)
+            B = mri.shape[0]
+
+            aug = apply_procedural_pathology_batch(
+                mri,
+                ac,
+                vent,
+                anc,
+                vox,
+                p_hydrocephalus=args.p_hydrocephalus,
+                p_ivh_clot=args.p_ivh_clot,
+                p_cavity=args.p_cavity,
+            )
+
+            mri_aug = aug["mri"]
+            if torch.rand(1).item() < 0.35:
+                gamma = torch.empty(B, 1, 1, 1, 1, device=device).uniform_(0.6, 1.7)
+                mri_aug = mri_aug.clamp(0.0, 1.0).pow(gamma)
+                if torch.rand(1).item() < 0.25:
+                    mri_aug = (1.0 - mri_aug) * (aug["acoustic_seg"] > 0).unsqueeze(1).float()
+
+            mri_only = float(torch.rand(1).item()) < args.p_mri_only
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                if mri_only:
+                    fov = torch.ones_like(mri_aug)
+                    mod_id = torch.zeros(B, dtype=torch.long, device=device)
+                    out = model_run(mri_aug, fov, aug["voxel_mm"], mod_id)
+                    loss, st = compute_ultraoink_loss(
+                        out,
                         aug["vent_seg"],
-                        fov_mri,
+                        fov,
                         aug["volumes_ml"],
                         aug["v3_width_mm"],
                         anchors=aug["anchors"],
                         w_distill=0.0,
                     )
-                    mri_feat = out_mri["brainid_feat"].detach()
                 else:
-                    loss_mri = mri_aug.new_zeros(())
-                    mri_feat = None
+                    fov_mri = torch.ones_like(mri_aug)
+                    mod_mri = torch.zeros(B, dtype=torch.long, device=device)
+                    if eff_w_distill > 0.0:
+                        out_mri = model_run(mri_aug, fov_mri, aug["voxel_mm"], mod_mri)
+                        loss_mri, _ = compute_ultraoink_loss(
+                            out_mri,
+                            aug["vent_seg"],
+                            fov_mri,
+                            aug["volumes_ml"],
+                            aug["v3_width_mm"],
+                            anchors=aug["anchors"],
+                            w_distill=0.0,
+                        )
+                        mri_feat = out_mri["brainid_feat"].detach()
+                    else:
+                        loss_mri = mri_aug.new_zeros(())
+                        mri_feat = None
 
-                sim = simulate_ultrasound_batch(
-                    aug["mri"],
-                    aug["acoustic_seg"],
-                    aug["voxel_mm"],
-                    p_sparse_sweep=args.p_sparse_sweep,
-                )
-                mod_us = torch.ones(B, dtype=torch.long, device=device)
-                out_us = model_run(sim["us_vol"], sim["fov_mask"], aug["voxel_mm"], mod_us)
-                loss_us, st = compute_ultraoink_loss(
-                    out_us,
-                    aug["vent_seg"],
-                    sim["fov_mask"],
-                    aug["volumes_ml"],
-                    aug["v3_width_mm"],
-                    anchors=aug["anchors"],
-                    mri_teacher_feat=mri_feat,
-                    w_distill=args.w_distill,
-                )
-                loss = loss_us + 0.35 * loss_mri
+                    sim = simulate_ultrasound_batch(
+                        aug["mri"],
+                        aug["acoustic_seg"],
+                        aug["voxel_mm"],
+                        p_sparse_sweep=args.p_sparse_sweep,
+                    )
+                    # Optional local probe-centered FOV cropping (note: disable spatial KD on cropped samples!)
+                    if args.p_local_crop > 0.0 and float(torch.rand(1).item()) < args.p_local_crop:
+                        cr = apply_local_fov_crop_batch(
+                            sim["us_vol"],
+                            sim["fov_mask"],
+                            aug["vent_seg"],
+                            aug["anchors"],
+                            aug["voxel_mm"],
+                            p_crop=1.0,
+                        )
+                        us_in, fov_in, vent_in, anc_in, vox_in = (
+                            cr["us_vol"],
+                            cr["fov_mask"],
+                            cr["vent_seg"],
+                            cr["anchors"],
+                            cr["voxel_mm"],
+                        )
+                        in_box_vols = _compute_in_box_vols(vent_in, vox_in)
+                        kd_feat_use = None  # cropped grid doesn't share pixel coordinates with uncropped MRI
+                    else:
+                        us_in, fov_in, vent_in, anc_in, vox_in = (
+                            sim["us_vol"],
+                            sim["fov_mask"],
+                            aug["vent_seg"],
+                            aug["anchors"],
+                            aug["voxel_mm"],
+                        )
+                        in_box_vols = aug["volumes_ml"]
+                        kd_feat_use = mri_feat
 
-        loss.backward()
+                    mod_us = torch.ones(B, dtype=torch.long, device=device)
+                    out_us = model_run(us_in, fov_in, vox_in, mod_us)
+                    loss_us, st = compute_ultraoink_loss(
+                        out_us,
+                        vent_in,
+                        fov_in,
+                        aug["volumes_ml"],  # ALWAYS predict true WHOLE-BRAIN MRI volumes!
+                        aug["v3_width_mm"],
+                        anchors=anc_in,
+                        mri_teacher_feat=kd_feat_use,
+                        in_box_volumes_ml=in_box_vols,
+                        w_distill=eff_w_distill,
+                    )
+                    loss = loss_us + 0.35 * loss_mri
+
+            (loss / float(args.grad_accum)).backward()
+            for k, v in st.items():
+                step_stats[k] = step_stats.get(k, 0.0) + v / float(args.grad_accum)
+
         torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
         for opt in opts:
             opt.step()
 
-        for k, v in st.items():
+        if ema_model is not None:
+            # Ramp EMA decay cleanly during early steps so EMA doesn't lag random init
+            eff_decay = min(args.ema_decay, (1.0 + step) / (10.0 + step))
+            _update_ema(ema_model, model, eff_decay)
+
+        for k, v in step_stats.items():
             running[k] = running.get(k, 0.0) + v
         running_n += 1
 
-        if step % 50 == 0 or step == 1:
+        if step % 100 == 0 or step == 1:
             avg = {k: v / max(running_n, 1) for k, v in running.items()}
             elapsed = time.time() - t_start
             print(
                 f"step {step:5d}/{args.steps} | {elapsed:6.1f}s | lr_f={lr_fac:.3f} | "
-                f"loss={avg['loss']:.4f} full={avg['l_full']:.3f} nll={avg['l_vol_nll']:.3f} "
-                f"v3w={avg['l_v3w']:.3f} kd={avg['l_kd']:.3f}"
+                f"loss={avg['loss']:.4f} full={avg['l_full']:.3f} ds={avg.get('l_ds',0):.3f} "
+                f"nll={avg['l_vol_nll']:.3f} v3w={avg['l_v3w']:.3f} kd={avg['l_kd']:.3f}"
             )
             running.clear()
             running_n = 0
 
         if step % args.eval_every == 0 or step == args.steps:
-            ev = evaluate_validation(model, val_loader, device)
+            eval_model = ema_model if (ema_model is not None and step >= 300) else model
+            ev = evaluate_validation(eval_model, val_loader, device)
             if args.real_us_dir and args.real_us_manifest:
                 ev["real_us_val"] = evaluate_real_paired_us(
-                    model,
+                    eval_model,
                     Path(args.real_us_dir),
                     Path(args.real_us_manifest),
                     split="val",
                     device=device,
                 )
             ev["step"] = step
+            ev["used_ema"] = eval_model is ema_model
             ev["elapsed_s"] = round(time.time() - t_start, 2)
             history.append(ev)
 
             us_d = ev["us_sim_val"]["dice"]["mean4"]
             us_v3_d = ev["us_sim_val"]["dice"]["v3"]
+            us_v4_d = ev["us_sim_val"]["dice"]["v4"]
             us_tot_mae = ev["us_sim_val"]["volumes"]["total"]["mae_ml"]
             us_tot_r = ev["us_sim_val"]["volumes"]["total"]["pearson_r"]
             us_v3_r = ev["us_sim_val"]["volumes"]["v3"]["pearson_r"]
             mri_d = ev["mri_val"]["dice"]["mean4"]
             mri_mae = ev["mri_val"]["volumes"]["total"]["mae_ml"]
-
-            # Selection objective strictly on `val`: US mean4 Dice + V3 Dice + volume correlation - log-NLL
             us_nll = ev["us_sim_val"]["volumes"]["total"].get("log_nll", 0.0)
+
             score = us_d + 0.5 * us_v3_d + 0.35 * us_tot_r + 0.25 * us_v3_r - 0.10 * us_nll
 
             real_str = ""
             if "real_us_val" in ev and ev["real_us_val"].get("n_scans", 0) > 0:
                 rv = ev["real_us_val"]["volumes"]["total"]
                 rv3 = ev["real_us_val"]["volumes"]["v3"]
-                real_str = f" | REAL-US val: tot_r={rv['pearson_r']:.3f} MAE={rv['mae_ml']:.1f}mL v3_r={rv3['pearson_r']:.3f}"
+                rd = ev["real_us_val"].get("vis_fov_dice", {}).get("mean4", 0.0)
+                real_str = f" | REAL-US val: visD4={rd:.3f} tot_r={rv['pearson_r']:.3f} MAE={rv['mae_ml']:.1f}mL v3_r={rv3['pearson_r']:.3f}"
 
             print(
-                f"=== VAL step {step} | MRI: D4={mri_d:.4f} MAE={mri_mae:.2f}mL | "
-                f"US-Sim: D4={us_d:.4f} V3_D={us_v3_d:.4f} tot_r={us_tot_r:.4f} MAE={us_tot_mae:.2f}mL v3_r={us_v3_r:.4f} "
+                f"=== VAL step {step} ({'EMA' if ev['used_ema'] else 'RAW'}) | MRI: D4={mri_d:.4f} MAE={mri_mae:.2f}mL | "
+                f"US-Sim: D4={us_d:.4f} V3={us_v3_d:.3f} V4={us_v4_d:.3f} tot_r={us_tot_r:.4f} MAE={us_tot_mae:.2f}mL v3_r={us_v3_r:.4f} "
                 f"| score={score:.4f}{real_str} ==="
             )
 
@@ -507,7 +588,7 @@ def main() -> None:
                         "step": step,
                         "best_score": best_score,
                         "model_cfg": asdict(cfg),
-                        "state_dict": model.state_dict(),
+                        "state_dict": eval_model.state_dict(),
                         "val_metrics": ev,
                     },
                     out_dir / "best.pt",

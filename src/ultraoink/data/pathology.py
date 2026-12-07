@@ -46,6 +46,7 @@ def apply_procedural_pathology_batch(
     p_midline_shift: float = 0.25,
     p_lifespan_scale: float = 0.45,
     p_flip_lr: float = 0.50,
+    p_cavity: float = 0.25,
     max_rot_deg: float = 18.0,
 ) -> dict[str, torch.Tensor]:
     """Apply fast batched GPU 3D anatomical & pathology augmentations.
@@ -211,6 +212,41 @@ def apply_procedural_pathology_batch(
                 ivh_mask[b] |= clot
                 acoustic_w[b, clot] = 5  # hyperechoic clot inside ventricle!
 
+    # 6b. Synthetic non-ventricular fluid cavities (surgical resection cavities / arachnoid cysts)
+    # and focal echogenic parenchymal masses (gliomas/edema):
+    # Acoustic class 12 = true anechoic fluid (identical Z/alpha to CSF) with vent_seg == 0!
+    # Prevents false-positive ventricle predictions on post-resection saline cavities (e.g., ReMIND/RESECT).
+    if p_cavity > 0.0:
+        do_cav = torch.rand(B, device=device) < p_cavity
+        if do_cav.any():
+            coords_d = torch.linspace(-1.0, 1.0, D, device=device).view(D, 1, 1)
+            coords_h = torch.linspace(-1.0, 1.0, H, device=device).view(1, H, 1)
+            coords_w = torch.linspace(-1.0, 1.0, W, device=device).view(1, 1, W)
+            for b in torch.where(do_cav)[0].tolist():
+                par_mask = (acoustic_w[b] == 8) | (acoustic_w[b] == 9)
+                idx_p = torch.nonzero(par_mask, as_tuple=False)
+                if idx_p.shape[0] < 40:
+                    continue
+                pick = idx_p[int(torch.randint(0, idx_p.shape[0], (1,)).item())]
+                c_d = -1.0 + 2.0 * float(pick[0]) / max(D - 1, 1)
+                c_h = -1.0 + 2.0 * float(pick[1]) / max(H - 1, 1)
+                c_w = -1.0 + 2.0 * float(pick[2]) / max(W - 1, 1)
+                rad_d = float(torch.empty(1).uniform_(0.10, 0.28).item())
+                rad_h = float(torch.empty(1).uniform_(0.10, 0.28).item())
+                rad_w = float(torch.empty(1).uniform_(0.10, 0.28).item())
+                ell = (
+                    ((coords_d - c_d) / rad_d) ** 2
+                    + ((coords_h - c_h) / rad_h) ** 2
+                    + ((coords_w - c_w) / rad_w) ** 2
+                ) <= 1.0
+                lesion = ell & par_mask & (vent_w[b] == 0)
+                if float(torch.rand(1).item()) < 0.70:
+                    # Anechoic surgical resection cavity / cyst (dark fluid, NOT a ventricle!)
+                    acoustic_w[b, lesion] = 12
+                else:
+                    # Mildly hyperechoic focal parenchymal mass (glioma / hemorrhage)
+                    acoustic_w[b, lesion] = 5
+
     # 7. Pan-lifespan head-size scaling (fetal 0.55x -> neonatal 0.68x -> pediatric 0.85x -> adult 1.0x)
     # Changes physical voxel_mm while keeping the canonical intracranial box normalized.
     if p_lifespan_scale > 0.0:
@@ -258,4 +294,87 @@ def apply_procedural_pathology_batch(
         "voxel_mm": voxel_mm_out,
         "volumes_ml": volumes_ml,
         "v3_width_mm": v3_width_mm,
+    }
+
+
+@torch.no_grad()
+def apply_local_fov_crop_batch(
+    us_vol: torch.Tensor,
+    fov_mask: torch.Tensor,
+    vent_seg: torch.Tensor,
+    anchors: torch.Tensor,
+    voxel_mm: torch.Tensor,
+    p_crop: float = 0.35,
+    min_frac: float = 0.56,
+    max_frac: float = 0.88,
+) -> dict[str, torch.Tensor]:
+    """Randomly crop simulated 3D ultrasound into a tighter probe-centered local sub-box
+    (mimicking real clinical cropped 3D US like ReMIND2Reg's 128mm FOV or POCUS cones),
+    resampling cleanly back to [D, H, W] and scaling `voxel_mm` accurately.
+
+    Note: Caller keeps TRUE WHOLE-BRAIN `volumes_ml` and `v3_width_mm` as volumetric targets
+    so the model learns to infer MRI-level whole-brain ventricle volumes from local crops!
+    """
+    device = us_vol.device
+    B, _, D, H, W = us_vol.shape
+    if p_crop <= 0.0:
+        return {
+            "us_vol": us_vol,
+            "fov_mask": fov_mask,
+            "vent_seg": vent_seg,
+            "anchors": anchors,
+            "voxel_mm": voxel_mm,
+        }
+
+    do_crop = torch.rand(B, device=device) < p_crop
+    if not do_crop.any():
+        return {
+            "us_vol": us_vol,
+            "fov_mask": fov_mask,
+            "vent_seg": vent_seg,
+            "anchors": anchors,
+            "voxel_mm": voxel_mm,
+        }
+
+    us_out = us_vol.clone()
+    fov_out = fov_mask.clone()
+    vent_out = vent_seg.clone()
+    anc_out = anchors.clone()
+    vox_out = voxel_mm.clone()
+
+    gd = torch.linspace(-1.0, 1.0, D, device=device)
+    gh = torch.linspace(-1.0, 1.0, H, device=device)
+    gw = torch.linspace(-1.0, 1.0, W, device=device)
+    zz, yy, xx = torch.meshgrid(gd, gh, gw, indexing="ij")
+    base = torch.stack([xx, yy, zz], dim=-1)  # [D, H, W, 3] in (w, h, d)
+
+    for b in torch.where(do_crop)[0].tolist():
+        frac = float(torch.empty(1).uniform_(min_frac, max_frac).item())
+        # Anchor crop center near active ultrasound frustum centroid (+ small jitter)
+        vis_idx = torch.nonzero(fov_mask[b, 0] > 0.25, as_tuple=False)
+        if vis_idx.shape[0] > 32:
+            c_dhw = vis_idx.float().mean(dim=0)
+            c_norm_dhw = -1.0 + 2.0 * c_dhw / torch.tensor([D - 1, H - 1, W - 1], device=device)
+            center_whd = c_norm_dhw[[2, 1, 0]] + torch.empty(3, device=device).uniform_(-0.12, 0.12)
+        else:
+            center_whd = torch.empty(3, device=device).uniform_(-0.20, 0.20)
+        # Keep crop box inside [-1, 1]^3
+        lim = max(0.0, 1.0 - frac)
+        center_whd = center_whd.clamp(-lim, lim)
+        g = (center_whd.view(1, 1, 1, 3) + frac * base).unsqueeze(0)
+
+        us_out[b : b + 1] = F.grid_sample(us_vol[b : b + 1], g, mode="bilinear", padding_mode="zeros", align_corners=True)
+        fov_out[b : b + 1] = F.grid_sample(fov_mask[b : b + 1], g, mode="bilinear", padding_mode="zeros", align_corners=True)
+        vent_out[b : b + 1] = F.grid_sample(
+            vent_seg[b : b + 1].unsqueeze(1).float(), g, mode="nearest", padding_mode="zeros", align_corners=True
+        ).squeeze(1).long()
+        anc_out[b : b + 1] = F.grid_sample(anchors[b : b + 1], g, mode="nearest", padding_mode="zeros", align_corners=True)
+        vox_out[b] = voxel_mm[b] * frac
+
+    return {
+        "us_vol": us_out,
+        "fov_mask": fov_out,
+        "vent_seg": vent_out,
+        "anchors": anc_out,
+        "voxel_mm": vox_out,
     }

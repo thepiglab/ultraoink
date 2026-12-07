@@ -18,9 +18,9 @@ import torch
 import torch.nn.functional as F
 
 # Class weights prioritizing small/clinically critical V3 (3rd ventricle) & V4 (4th ventricle)
-VENT_CE_WEIGHTS = (0.25, 1.5, 1.5, 4.5, 3.0)
-VENT_DICE_WEIGHTS = (1.0, 1.0, 2.5, 1.8)  # classes 1..4: LV-L, LV-R, V3, V4
-VOL_NLL_WEIGHTS = (1.0, 1.0, 2.0, 1.4, 1.6)  # LV-L, LV-R, V3, V4, Total
+VENT_CE_WEIGHTS = (0.25, 1.5, 1.5, 4.5, 3.8)
+VENT_DICE_WEIGHTS = (1.0, 1.0, 2.5, 2.4)  # classes 1..4: LV-L, LV-R, V3, V4
+VOL_NLL_WEIGHTS = (1.0, 1.0, 2.0, 1.6, 1.6)  # LV-L, LV-R, V3, V4, Total
 
 
 def weighted_multiclass_dice_loss(
@@ -67,6 +67,7 @@ def compute_ultraoink_loss(
     v3_width_mm: torch.Tensor,
     anchors: torch.Tensor | None = None,
     mri_teacher_feat: torch.Tensor | None = None,
+    in_box_volumes_ml: torch.Tensor | None = None,
     w_full_seg: float = 1.0,
     w_vis_seg: float = 0.35,
     w_aux: float = 0.25,
@@ -74,6 +75,7 @@ def compute_ultraoink_loss(
     w_seg_vol: float = 0.25,
     w_v3_width: float = 0.15,
     w_distill: float = 0.30,
+    w_deep_sup: float = 0.25,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     device = vent_seg.device
     ce_w = torch.tensor(VENT_CE_WEIGHTS, device=device, dtype=torch.float32)
@@ -82,6 +84,19 @@ def compute_ultraoink_loss(
     loss_full_ce = F.cross_entropy(out["full_logits"].float(), vent_seg, weight=ce_w)
     loss_full_dice = weighted_multiclass_dice_loss(out["full_logits"], vent_seg)
     loss_full = loss_full_dice + 0.5 * loss_full_ce
+
+    # 1b. Optional multi-scale deep supervision (nnU-Net style auxiliary decoder heads)
+    loss_ds = vent_seg.new_zeros((), dtype=torch.float32)
+    if w_deep_sup > 0.0:
+        for key, scale_w in (("ds1_logits", 0.65), ("ds2_logits", 0.35)):
+            dsl = out.get(key)
+            if dsl is not None:
+                tgt_ds = F.interpolate(
+                    vent_seg.unsqueeze(1).float(), size=dsl.shape[2:], mode="nearest"
+                ).squeeze(1).long()
+                l_ce = F.cross_entropy(dsl.float(), tgt_ds, weight=ce_w)
+                l_dc = weighted_multiclass_dice_loss(dsl, tgt_ds)
+                loss_ds = loss_ds + scale_w * (l_dc + 0.5 * l_ce)
 
     # 2. Visible-only ventricle loss (masked to acoustically illuminated region)
     vis_region = (fov_mask > 0.15)
@@ -104,20 +119,21 @@ def compute_ultraoink_loss(
         dice_aux = 1.0 - ((2.0 * inter + 1e-4) / (denom + 1e-4)).mean()
         loss_aux = bce + dice_aux
 
-    # 4. Calibrated Heteroscedastic Gaussian NLL in log-volume space log(V + 0.1)
+    # 4. Calibrated Heteroscedastic Gaussian NLL in log-volume space log(V + 0.1) on WHOLE-BRAIN MRI volumes
     log_true = torch.log(volumes_ml.float().clamp(min=0.0) + 0.1)  # [B, 5]
     log_mean = out["log_vol_mean"].float()
     log_var = out["log_vol_logvar"].float()
     vol_w = torch.tensor(VOL_NLL_WEIGHTS, device=device, dtype=torch.float32).unsqueeze(0)
 
     sq_err = (log_mean - log_true) ** 2
-    # Beta-NLL style variance weighting prevents variance collapse early while preserving calibration
     nll_per = 0.5 * (torch.exp(-log_var) * sq_err + log_var)
     loss_vol_nll = (nll_per * vol_w).sum(dim=1).mean() / vol_w.sum()
 
-    # Direct soft-mask integrated log-volume Huber loss (prevents mask/scalar drift!)
+    # Direct soft-mask integrated log-volume Huber loss (matches in-box volumes under local crop!)
+    seg_ref = in_box_volumes_ml if in_box_volumes_ml is not None else volumes_ml
+    log_seg_ref = torch.log(seg_ref.float().clamp(min=0.0) + 0.1)
     log_seg = torch.log(out["seg_vol_ml"].float().clamp(min=0.0) + 0.1)
-    loss_seg_vol = (F.smooth_l1_loss(log_seg, log_true, beta=0.1, reduction="none") * vol_w).sum(dim=1).mean() / vol_w.sum()
+    loss_seg_vol = (F.smooth_l1_loss(log_seg, log_seg_ref, beta=0.1, reduction="none") * vol_w).sum(dim=1).mean() / vol_w.sum()
 
     # 5. 3rd-Ventricle transverse width (mm) loss
     loss_v3_w = F.smooth_l1_loss(out["v3_width_mm"].float(), v3_width_mm.float(), beta=0.5)
@@ -133,6 +149,7 @@ def compute_ultraoink_loss(
 
     total = (
         w_full_seg * loss_full
+        + w_deep_sup * loss_ds
         + w_vis_seg * loss_vis
         + w_aux * loss_aux
         + w_vol_nll * loss_vol_nll
@@ -144,6 +161,7 @@ def compute_ultraoink_loss(
     stats = {
         "loss": float(total.detach().item()),
         "l_full": float(loss_full.detach().item()),
+        "l_ds": float(loss_ds.detach().item()),
         "l_vis": float(loss_vis.detach().item()),
         "l_aux": float(loss_aux.detach().item()),
         "l_vol_nll": float(loss_vol_nll.detach().item()),

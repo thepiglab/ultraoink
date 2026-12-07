@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from ultraoink.data.labels import build_acoustic_and_target_maps, compute_exact_volumes_ml
-from ultraoink.data.pathology import apply_procedural_pathology_batch
+from ultraoink.data.pathology import apply_local_fov_crop_batch, apply_procedural_pathology_batch
 from ultraoink.data.splits import audit_splits, build_zero_leakage_splits
 from ultraoink.losses.composite import compute_ultraoink_loss
 from ultraoink.models.ultraoink3d import UltraOink3D, UltraOinkConfig
@@ -71,17 +71,34 @@ def test_physics_simulator_and_model_step_cpu():
     an = torch.from_numpy(maps["anchor_masks"].astype(np.float32)).unsqueeze(0).expand(B, -1, -1, -1, -1).clone()
     vox = torch.full((B,), 4.0)
 
-    aug = apply_procedural_pathology_batch(mri, ac, vt, an, vox)
+    aug = apply_procedural_pathology_batch(mri, ac, vt, an, vox, p_cavity=1.0)
     sim = simulate_ultrasound_batch(aug["mri"], aug["acoustic_seg"], aug["voxel_mm"], n_r=32, n_el=24, n_az=24)
     assert sim["us_vol"].shape == (B, 1, D, D, D)
     assert torch.isfinite(sim["us_vol"]).all()
     assert sim["fov_mask"].max() > 0.5
 
-    cfg = UltraOinkConfig(base_channels=(8, 16, 32, 32), width_mult=1.0, blocks_per_stage=(1, 1, 1, 1), bottleneck_layers=1, head_dim=16)
+    cr = apply_local_fov_crop_batch(sim["us_vol"], sim["fov_mask"], aug["vent_seg"], aug["anchors"], aug["voxel_mm"], p_crop=1.0)
+    assert cr["us_vol"].shape == (B, 1, D, D, D)
+    assert (cr["voxel_mm"] < aug["voxel_mm"]).all()
+
+    cfg = UltraOinkConfig(
+        base_channels=(8, 16, 32, 32),
+        width_mult=1.0,
+        blocks_per_stage=(1, 1, 1, 1),
+        bottleneck_layers=1,
+        head_dim=16,
+        use_mirror_fusion=False,
+        use_deep_supervision=True,
+        use_large_kernel=True,
+        use_fourier_pos=True,
+    )
     model = UltraOink3D(cfg)
     opts = build_mup_optimizers(model, lr=1e-3, optimizer_type="muon", width_mult=1.0)
-    out = model(sim["us_vol"], sim["fov_mask"], aug["voxel_mm"], torch.ones(B, dtype=torch.long))
-    loss, stats = compute_ultraoink_loss(out, aug["vent_seg"], sim["fov_mask"], aug["volumes_ml"], aug["v3_width_mm"], anchors=aug["anchors"])
+    out = model(cr["us_vol"], cr["fov_mask"], cr["voxel_mm"], torch.ones(B, dtype=torch.long))
+    assert out["ds1_logits"] is not None and out["ds2_logits"] is not None
+    loss, stats = compute_ultraoink_loss(
+        out, cr["vent_seg"], cr["fov_mask"], aug["volumes_ml"], aug["v3_width_mm"], anchors=cr["anchors"]
+    )
     assert torch.isfinite(loss)
     loss.backward()
     for o in opts:
