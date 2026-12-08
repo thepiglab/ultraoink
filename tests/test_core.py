@@ -190,4 +190,23 @@ def test_v07_coord_free_jepa_and_honest_metrics():
     z_collapsed = torch.zeros(512, 32)
     assert float(sigreg_epps_pulley_loss(z_collapsed)) > 5.0 * float(sigreg_epps_pulley_loss(z_gauss))
     assert float(vicreg_vc_loss(z_collapsed)) > float(vicreg_vc_loss(z_gauss))
+    # Verify v0.8 hybrid 8ch local-contrast + stochastic coord dropout works cleanly in train & eval!
+    cfg_h = UltraOinkConfig(
+        base_channels=(8, 16, 32, 32),
+        width_mult=1.0,
+        blocks_per_stage=(1, 1, 1, 1),
+        bottleneck_layers=1,
+        head_dim=16,
+        fast_level0=True,
+        hybrid_local_coord=True,
+        coord_drop_prob=0.5,
+        bpos_drop_prob=0.35,
+    )
+    mh = UltraOink3D(cfg_h).train()
+    oh = mh(img, fov_t, vox, torch.ones(B, dtype=torch.long))
+    assert oh["full_logits"].shape == (B, 5, G, G, G) and oh["jepa_pred_feat"].shape == oh["brainid_feat"].shape
+    mh.eval()
+    oh_e = mh(img, fov_t, vox, torch.ones(B, dtype=torch.long))
+    assert torch.isfinite(oh_e["pred_vol_ml"]).all()
+
     l_jepa.backward()

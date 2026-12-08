@@ -266,6 +266,7 @@ def main() -> None:
     ap.add_argument("--bottleneck-layers", type=int, default=4)
     ap.add_argument("--fast-level0", action="store_true", help="Depthwise-separable Level-0 convs (cuts 3D MACs ~3x for fast CPU-WASM!)")
     ap.add_argument("--coord-free-local", action="store_true", help="v0.7: multi-scale local contrast stem (no box-center shortcut!)")
+    ap.add_argument("--hybrid-local-coord", action="store_true", help="v0.8: 8ch hybrid [img, fov, lc5/11/21, drop(x,y,z)] + stochastic b_pos dropout")
     ap.add_argument("--clinical-low-cnr", action="store_true", help="v0.7: clinical low-CNR simulator")
     ap.add_argument("--real-aligned-only", action="store_true", help="v0.7: supervise real 3D US only on polarity-QC'd aligned scans")
     ap.add_argument("--w-full-seg", type=float, default=1.0)
@@ -325,6 +326,7 @@ def main() -> None:
         use_fourier_pos=args.fourier_pos,
         fast_level0=args.fast_level0,
         coord_free_local=args.coord_free_local,
+        hybrid_local_coord=args.hybrid_local_coord,
     )
     student = UltraOink3D(s_cfg).to(device)
     ema_student = copy.deepcopy(student).eval()

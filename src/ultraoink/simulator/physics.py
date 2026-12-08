@@ -285,7 +285,11 @@ def simulate_ultrasound_batch(
                 [rad * math.sin(phi) * math.cos(theta), rad * math.sin(phi) * math.sin(theta), rad * math.cos(phi)],
                 device=device,
             )
-            target[b] = torch.empty(3, device=device).uniform_(-0.30, 0.30)
+            if clinical_low_cnr and float(torch.rand(1).item()) < 0.40:
+                # Off-center surgical aim so lateral ventricles frequently sit right on the cone boundary (RESECT Case4/7/13!)
+                target[b] = torch.empty(3, device=device).uniform_(-0.46, 0.46)
+            else:
+                target[b] = torch.empty(3, device=device).uniform_(-0.30, 0.30)
             # Span narrow surgical cones (matching RESECT 0.02 / ReMIND 0.08) up to wide craniotomy sweeps!
             half_el[b] = float(torch.empty(1).uniform_(16.0, 46.0).item()) * math.pi / 180.0
             half_az[b] = float(torch.empty(1).uniform_(16.0, 46.0).item()) * math.pi / 180.0
@@ -417,15 +421,21 @@ def simulate_ultrasound_batch(
     w_m = (1.0 - w_f - w_c).clamp(0.0, 1.0)
     speckle_env = w_f * env_fine + w_m * env_med + w_c * env_coarse
 
-    # Random angular acoustic coupling dropout wedges (probe contact loss / bone edge shadow)
-    do_drop = torch.rand(B, device=device) < 0.25
-    if do_drop.any():
-        az_idx = torch.linspace(-1.0, 1.0, n_az, device=device).view(1, 1, 1, n_az)
-        for b in torch.where(do_drop)[0].tolist():
-            c_az = float(torch.empty(1).uniform_(-0.9, 0.9).item())
-            w_az = float(torch.empty(1).uniform_(0.08, 0.22).item())
-            drop_atten = 1.0 - 0.75 * torch.exp(-0.5 * ((az_idx - c_az) / w_az) ** 2)
-            eff_energy[b] = eff_energy[b] * drop_atten
+    # Random angular acoustic coupling dropout wedges (probe contact loss / temporal-bone edge shadows!)
+    # On adult intact-skull TCS (wid==2), deep radial temporal-bone shadow stripes happen frequently (~65%)
+    # and must NEVER be misclassified as dilated anechoic ventricles!
+    az_idx = torch.linspace(-1.0, 1.0, n_az, device=device).view(1, 1, 1, n_az)
+    for b in range(B):
+        wid_b = int(window_ids[b].item())
+        p_w = 0.65 if (clinical_low_cnr and wid_b == 2) else 0.25
+        if float(torch.rand(1).item()) < p_w:
+            n_wedges = int(torch.randint(1, 3, (1,)).item()) if (clinical_low_cnr and wid_b == 2) else 1
+            for _ in range(n_wedges):
+                c_az = float(torch.empty(1).uniform_(-0.9, 0.9).item())
+                w_az = float(torch.empty(1).uniform_(0.08, 0.24).item())
+                depth = float(torch.empty(1).uniform_(0.80, 0.96).item()) if (clinical_low_cnr and wid_b == 2) else 0.75
+                drop_atten = 1.0 - depth * torch.exp(-0.5 * ((az_idx - c_az) / w_az) ** 2)
+                eff_energy[b] = eff_energy[b] * drop_atten
 
     # Depth-dependent near-field reverberation / sidelobe clutter (decays before deep central ventricles!)
     reverb_strength = (0.02 + 0.08 * torch.rand(B, device=device)).view(B, 1, 1, 1, 1)

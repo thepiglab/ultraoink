@@ -46,6 +46,9 @@ class UltraOinkConfig:
     use_fourier_pos: bool = False
     fast_level0: bool = False
     coord_free_local: bool = False
+    hybrid_local_coord: bool = False
+    coord_drop_prob: float = 0.50
+    bpos_drop_prob: float = 0.35
     dropout: float = 0.0
 
     @property
@@ -202,8 +205,12 @@ class UltraOink3D(nn.Module):
             nn.Linear(cond_dim, cond_dim),
         )
 
-        # Input stem: [img, fov_mask, phys_x_cm, phys_y_cm, phys_z_cm] = 5 channels
-        self.stem = nn.Conv3d(5, c0, kernel_size=3, padding=1, bias=False)
+        # Input stem:
+        #   - default (5ch): [img, fov_mask, phys_x, phys_y, phys_z]
+        #   - coord_free_local (5ch): [img, fov_mask, lc5, lc11, lc21]
+        #   - hybrid_local_coord v0.8 (8ch): [img, fov_mask, lc5, lc11, lc21, drop(x,y,z)]
+        stem_in_ch = 8 if cfg.hybrid_local_coord else 5
+        self.stem = nn.Conv3d(stem_in_ch, c0, kernel_size=3, padding=1, bias=False)
 
         total_blocks = sum(cfg.blocks_per_stage) * 2 + cfg.bottleneck_layers
         rscale = 1.0 / math.sqrt(max(2.0, float(total_blocks)))
@@ -270,7 +277,7 @@ class UltraOink3D(nn.Module):
                 nn.SiLU(),
                 nn.Conv3d(256, 256, kernel_size=1, bias=False),
             )
-            if cfg.coord_free_local
+            if (cfg.coord_free_local or cfg.hybrid_local_coord)
             else None
         )
 
@@ -374,7 +381,14 @@ class UltraOink3D(nn.Module):
 
         cond = self.mod_emb(modality_id.clamp(0, 3)) + self.scale_mlp(torch.stack([log_vox, fov_cov], dim=-1))
 
-        if self.cfg.coord_free_local:
+        if self.cfg.hybrid_local_coord:
+            lc = self._build_local_contrast_features(img, fov_mask)
+            coords = self._build_physical_coords(B, D, H, W, voxel_mm, device, dtype)
+            if self.training and self.cfg.coord_drop_prob > 0.0:
+                keep_c = (torch.rand(B, 1, 1, 1, 1, device=device) >= self.cfg.coord_drop_prob).to(dtype)
+                coords = coords * keep_c
+            extra_ch = torch.cat([lc, coords], dim=1)
+        elif self.cfg.coord_free_local:
             extra_ch = self._build_local_contrast_features(img, fov_mask)
         else:
             extra_ch = self._build_physical_coords(B, D, H, W, voxel_mm, device, dtype)
@@ -417,6 +431,9 @@ class UltraOink3D(nn.Module):
             else:
                 b_pos_in = b_xyz
             b_pos = self.bot_pos_proj(b_pos_in)
+            if self.training and self.cfg.hybrid_local_coord and self.cfg.bpos_drop_prob > 0.0:
+                keep_bp = (torch.rand(B, 1, 1, device=device) >= self.cfg.bpos_drop_prob).to(dtype)
+                b_pos = b_pos * keep_bp
             tokens = tokens + b_pos
             for tblk in self.bot_attn:
                 tokens = tblk(tokens)

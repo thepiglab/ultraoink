@@ -709,6 +709,9 @@ def main() -> None:
     ap.add_argument("--fourier-pos", action="store_true")
     ap.add_argument("--fast-level0", action="store_true", help="Depthwise-separable Level-0 convs (~3x faster CPU-WASM!)")
     ap.add_argument("--coord-free-local", action="store_true", help="v0.7: replace stem (x,y,z) coords with multi-scale local contrast + Brain-JEPA predictor")
+    ap.add_argument("--hybrid-local-coord", action="store_true", help="v0.8: 8ch hybrid [img, fov, lc5/11/21, drop(x,y,z)] + stochastic b_pos dropout")
+    ap.add_argument("--coord-drop-prob", type=float, default=0.50, help="v0.8: stem coordinate dropout probability during training")
+    ap.add_argument("--bpos-drop-prob", type=float, default=0.35, help="v0.8: bottleneck positional encoding dropout probability during training")
     # Optimization
     ap.add_argument("--optimizer", default="muon", choices=["muon", "cautious_muon", "normuon", "adamw"])
     ap.add_argument("--lr", type=float, default=3.0e-3)
@@ -847,6 +850,9 @@ def main() -> None:
         use_fourier_pos=args.fourier_pos,
         fast_level0=args.fast_level0,
         coord_free_local=args.coord_free_local,
+        hybrid_local_coord=args.hybrid_local_coord,
+        coord_drop_prob=args.coord_drop_prob,
+        bpos_drop_prob=args.bpos_drop_prob,
     )
     model = UltraOink3D(cfg).to(device)
     ema_model = copy.deepcopy(model).eval() if args.ema_decay > 0.0 else None

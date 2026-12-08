@@ -212,8 +212,9 @@ def compute_ultraoink_loss(
                 loss_ds = loss_ds + scale_w * (l_dc + 0.5 * l_ce)
 
     # 2. Visible-only ventricle loss (masked to acoustically illuminated region)
-    # Supervise BOTH `vis_logits` AND `full_logits` strictly inside the ultrasound cone so the
-    # primary segmentation head is razor-sharp on actual ultrasound pixels before extrapolating!
+    # Supervise BOTH `vis_logits` AND `full_logits` strictly inside the ultrasound cone, add a
+    # recall-boosted foreground Tversky term (beta=0.68 -> penalizes missing dark CSF at cone edges!),
+    # AND explicitly suppress any out-of-cone foreground hallucination in `vis_logits`!
     vis_region = (fov_mask > 0.15)
     vis_target = torch.where(vis_region[:, 0], vent_seg, torch.zeros_like(vent_seg))
     loss_vis_dice = weighted_multiclass_dice_loss(
@@ -222,13 +223,37 @@ def compute_ultraoink_loss(
     loss_vis_ce_vox = F.cross_entropy(out["vis_logits"].float(), vis_target, weight=ce_w, reduction="none")
     vis_denom = vis_region[:, 0].float().sum().clamp(min=1.0)
     loss_vis_ce = (loss_vis_ce_vox * vis_region[:, 0].float()).sum() / vis_denom
+    # Explicitly force `vis_logits` to predict background (class 0) OUTSIDE the ultrasound cone!
+    out_region = (~vis_region[:, 0]).float()
+    out_denom = out_region.sum().clamp(min=1.0)
+    vis_p = F.softmax(out["vis_logits"].float(), dim=1)
+    loss_vis_out_bg = ((1.0 - vis_p[:, 0]) * out_region).sum() / out_denom
+
     loss_full_in_dice = weighted_multiclass_dice_loss(
         out["full_logits"], vis_target, class_weights=dice_w_t, mask=vis_region
     )
     loss_full_in_ce = (
         F.cross_entropy(out["full_logits"].float(), vis_target, weight=ce_w, reduction="none") * vis_region[:, 0].float()
     ).sum() / vis_denom
-    loss_vis = 0.5 * (loss_vis_dice + 0.5 * loss_vis_ce) + 0.5 * (loss_full_in_dice + 0.5 * loss_full_in_ce)
+
+    # Recall-boosted foreground Tversky inside the cone (alpha=0.32 FP, beta=0.68 FN) so narrow surgical
+    # cone-edge ventricles (e.g. Case4/Case7/Case13) are NOT dropped to background!
+    full_p = F.softmax(out["full_logits"].float(), dim=1)
+    p_fg_in = (1.0 - full_p[:, 0]) * vis_region[:, 0].float()
+    t_fg_in = (vis_target > 0).float()
+    tp = (p_fg_in * t_fg_in).flatten(1).sum(dim=1)
+    fp = (p_fg_in * (1.0 - t_fg_in)).flatten(1).sum(dim=1)
+    fn = ((1.0 - p_fg_in) * t_fg_in).flatten(1).sum(dim=1)
+    has_fg = (t_fg_in.flatten(1).sum(dim=1) > 4.0).float()
+    tversky = (tp + 1e-4) / (tp + 0.32 * fp + 0.68 * fn + 1e-4)
+    loss_in_tversky = (((1.0 - tversky) * has_fg).sum() / has_fg.sum().clamp(min=1.0)) if has_fg.sum() > 0 else loss_vis_dice.new_zeros(())
+
+    loss_vis = (
+        0.40 * (loss_vis_dice + 0.5 * loss_vis_ce)
+        + 0.40 * (loss_full_in_dice + 0.5 * loss_full_in_ce)
+        + 0.25 * loss_in_tversky
+        + 0.30 * loss_vis_out_bg
+    )
 
     # 3. Auxiliary anatomical anchor loss (Thalami framing V3, BS+CB framing V4, Falx)
     loss_aux = vent_seg.new_zeros((), dtype=torch.float32)

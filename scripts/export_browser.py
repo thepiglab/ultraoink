@@ -149,7 +149,11 @@ class UltraOinkBrowserExport(nn.Module):
         fov_cov = (fov_mask > 0.2).to(img.dtype).mean(dim=(1, 2, 3, 4))
         cond = self.mod_emb(modality_id.clamp(0, 3)) + self.scale_mlp(torch.stack([log_vox, fov_cov], dim=-1))
 
-        if getattr(self.cfg, "coord_free_local", False):
+        if getattr(self.cfg, "hybrid_local_coord", False):
+            lc = UltraOink3D._build_local_contrast_features(img, fov_mask)
+            coords = self._expand_coords_1d(self.ramp_full, B) * (voxel_mm / 100.0).reshape(B, 1, 1, 1, 1)
+            extra_ch = torch.cat([lc, coords], dim=1)
+        elif getattr(self.cfg, "coord_free_local", False):
             extra_ch = UltraOink3D._build_local_contrast_features(img, fov_mask)
         else:
             extra_ch = self._expand_coords_1d(self.ramp_full, B) * (voxel_mm / 100.0).reshape(B, 1, 1, 1, 1)
