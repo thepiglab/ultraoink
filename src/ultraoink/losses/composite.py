@@ -224,10 +224,13 @@ def compute_ultraoink_loss(
     vis_denom = vis_region[:, 0].float().sum().clamp(min=1.0)
     loss_vis_ce = (loss_vis_ce_vox * vis_region[:, 0].float()).sum() / vis_denom
     # Explicitly force `vis_logits` to predict background (class 0) OUTSIDE the ultrasound cone!
+    # Normalize out-of-cone false positives by the in-cone foreground volume (not 820k total BG voxels!)
+    # so leaking 2,000 voxels outside the cone produces a ~1.1 penalty instead of a diluted 0.002!
     out_region = (~vis_region[:, 0]).float()
-    out_denom = out_region.sum().clamp(min=1.0)
     vis_p = F.softmax(out["vis_logits"].float(), dim=1)
-    loss_vis_out_bg = ((1.0 - vis_p[:, 0]) * out_region).sum() / out_denom
+    out_fp = ((1.0 - vis_p[:, 0]) * out_region).flatten(1).sum(dim=1)
+    in_fg_ref = (vis_target > 0).float().flatten(1).sum(dim=1).clamp(min=32.0)
+    loss_vis_out_bg = torch.log1p(out_fp / in_fg_ref).mean()
 
     loss_full_in_dice = weighted_multiclass_dice_loss(
         out["full_logits"], vis_target, class_weights=dice_w_t, mask=vis_region
@@ -236,23 +239,35 @@ def compute_ultraoink_loss(
         F.cross_entropy(out["full_logits"].float(), vis_target, weight=ce_w, reduction="none") * vis_region[:, 0].float()
     ).sum() / vis_denom
 
-    # Recall-boosted foreground Tversky inside the cone (alpha=0.32 FP, beta=0.68 FN) so narrow surgical
-    # cone-edge ventricles (e.g. Case4/Case7/Case13) are NOT dropped to background!
+    # Recall-boosted foreground Tversky inside the cone (alpha=0.32 FP, beta=0.68 FN) on BOTH
+    # `full_logits` and `vis_logits` so narrow cone-edge ventricles (Case4/Case7/Case13) are not dropped!
     full_p = F.softmax(out["full_logits"].float(), dim=1)
-    p_fg_in = (1.0 - full_p[:, 0]) * vis_region[:, 0].float()
     t_fg_in = (vis_target > 0).float()
-    tp = (p_fg_in * t_fg_in).flatten(1).sum(dim=1)
-    fp = (p_fg_in * (1.0 - t_fg_in)).flatten(1).sum(dim=1)
-    fn = ((1.0 - p_fg_in) * t_fg_in).flatten(1).sum(dim=1)
     has_fg = (t_fg_in.flatten(1).sum(dim=1) > 4.0).float()
-    tversky = (tp + 1e-4) / (tp + 0.32 * fp + 0.68 * fn + 1e-4)
-    loss_in_tversky = (((1.0 - tversky) * has_fg).sum() / has_fg.sum().clamp(min=1.0)) if has_fg.sum() > 0 else loss_vis_dice.new_zeros(())
+    if has_fg.sum() > 0:
+        p_full_in = (1.0 - full_p[:, 0]) * vis_region[:, 0].float()
+        tp_f = (p_full_in * t_fg_in).flatten(1).sum(dim=1)
+        fp_f = (p_full_in * (1.0 - t_fg_in)).flatten(1).sum(dim=1)
+        fn_f = ((1.0 - p_full_in) * t_fg_in).flatten(1).sum(dim=1)
+        tv_f = (tp_f + 1e-4) / (tp_f + 0.32 * fp_f + 0.68 * fn_f + 1e-4)
+
+        p_vis_in = (1.0 - vis_p[:, 0]) * vis_region[:, 0].float()
+        tp_v = (p_vis_in * t_fg_in).flatten(1).sum(dim=1)
+        fp_v = (p_vis_in * (1.0 - t_fg_in)).flatten(1).sum(dim=1)
+        fn_v = ((1.0 - p_vis_in) * t_fg_in).flatten(1).sum(dim=1)
+        tv_v = (tp_v + 1e-4) / (tp_v + 0.32 * fp_v + 0.68 * fn_v + 1e-4)
+
+        loss_in_tversky = (
+            ((1.0 - 0.5 * (tv_f + tv_v)) * has_fg).sum() / has_fg.sum().clamp(min=1.0)
+        )
+    else:
+        loss_in_tversky = loss_vis_dice.new_zeros(())
 
     loss_vis = (
         0.40 * (loss_vis_dice + 0.5 * loss_vis_ce)
         + 0.40 * (loss_full_in_dice + 0.5 * loss_full_in_ce)
         + 0.25 * loss_in_tversky
-        + 0.30 * loss_vis_out_bg
+        + 0.35 * loss_vis_out_bg
     )
 
     # 3. Auxiliary anatomical anchor loss (Thalami framing V3, BS+CB framing V4, Falx)
