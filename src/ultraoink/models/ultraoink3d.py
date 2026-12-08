@@ -47,6 +47,7 @@ class UltraOinkConfig:
     fast_level0: bool = False
     coord_free_local: bool = False
     hybrid_local_coord: bool = False
+    dual_log_stem: bool = False
     coord_drop_prob: float = 0.50
     bpos_drop_prob: float = 0.35
     dropout: float = 0.0
@@ -209,7 +210,13 @@ class UltraOink3D(nn.Module):
         #   - default (5ch): [img, fov_mask, phys_x, phys_y, phys_z]
         #   - coord_free_local (5ch): [img, fov_mask, lc5, lc11, lc21]
         #   - hybrid_local_coord v0.8 (8ch): [img, fov_mask, lc5, lc11, lc21, drop(x,y,z)]
-        stem_in_ch = 8 if cfg.hybrid_local_coord else 5
+        #   - dual_log_stem v0.9 (9ch): [img, log_img, fov_mask, lc5(log), lc11(log), lc21(log), drop(x,y,z)]
+        if cfg.dual_log_stem:
+            stem_in_ch = 9
+        elif cfg.hybrid_local_coord:
+            stem_in_ch = 8
+        else:
+            stem_in_ch = 5
         self.stem = nn.Conv3d(stem_in_ch, c0, kernel_size=3, padding=1, bias=False)
 
         total_blocks = sum(cfg.blocks_per_stage) * 2 + cfg.bottleneck_layers
@@ -277,7 +284,7 @@ class UltraOink3D(nn.Module):
                 nn.SiLU(),
                 nn.Conv3d(256, 256, kernel_size=1, bias=False),
             )
-            if (cfg.coord_free_local or cfg.hybrid_local_coord)
+            if (cfg.coord_free_local or cfg.hybrid_local_coord or cfg.dual_log_stem)
             else None
         )
 
@@ -347,6 +354,18 @@ class UltraOink3D(nn.Module):
         return coords * scale_dm
 
     @staticmethod
+    def _build_log_expanded(img: torch.Tensor, fov_mask: torch.Tensor) -> torch.Tensor:
+        """Dual-window log-expanded intensity `log(1 + 15*x)/log(16)` masked to FOV.
+
+        Expands dark adult intact-skull TCS brain interior [0.00, 0.15] by ~4x while keeping
+        blazingly bright contralateral skull inner-table reflections anchored at 1.0
+        (uses standard Add + Log for universal ONNX/WASM compatibility).
+        """
+        fov_f = (fov_mask > 0.1).float()
+        log_img = (torch.log(1.0 + 15.0 * img.float().clamp(min=0.0)) / math.log(16.0)) * fov_f
+        return log_img.to(img.dtype)
+
+    @staticmethod
     def _build_local_contrast_features(img: torch.Tensor, fov_mask: torch.Tensor) -> torch.Tensor:
         """Multi-scale FOV-masked local contrast (k=5, 11, 21) replacing global (x,y,z) coords in the stem.
 
@@ -381,18 +400,27 @@ class UltraOink3D(nn.Module):
 
         cond = self.mod_emb(modality_id.clamp(0, 3)) + self.scale_mlp(torch.stack([log_vox, fov_cov], dim=-1))
 
-        if self.cfg.hybrid_local_coord:
+        if self.cfg.dual_log_stem:
+            log_img = self._build_log_expanded(img, fov_mask)
+            lc = self._build_local_contrast_features(log_img, fov_mask)
+            coords = self._build_physical_coords(B, D, H, W, voxel_mm, device, dtype)
+            if self.training and self.cfg.coord_drop_prob > 0.0:
+                keep_c = (torch.rand(B, 1, 1, 1, 1, device=device) >= self.cfg.coord_drop_prob).to(dtype)
+                coords = coords * keep_c
+            x = torch.cat([img, log_img, fov_mask, lc, coords], dim=1)
+        elif self.cfg.hybrid_local_coord:
             lc = self._build_local_contrast_features(img, fov_mask)
             coords = self._build_physical_coords(B, D, H, W, voxel_mm, device, dtype)
             if self.training and self.cfg.coord_drop_prob > 0.0:
                 keep_c = (torch.rand(B, 1, 1, 1, 1, device=device) >= self.cfg.coord_drop_prob).to(dtype)
                 coords = coords * keep_c
-            extra_ch = torch.cat([lc, coords], dim=1)
+            x = torch.cat([img, fov_mask, lc, coords], dim=1)
         elif self.cfg.coord_free_local:
             extra_ch = self._build_local_contrast_features(img, fov_mask)
+            x = torch.cat([img, fov_mask, extra_ch], dim=1)
         else:
             extra_ch = self._build_physical_coords(B, D, H, W, voxel_mm, device, dtype)
-        x = torch.cat([img, fov_mask, extra_ch], dim=1)
+            x = torch.cat([img, fov_mask, extra_ch], dim=1)
         x = self.stem(x)
 
         for blk in self.enc0:
@@ -431,7 +459,7 @@ class UltraOink3D(nn.Module):
             else:
                 b_pos_in = b_xyz
             b_pos = self.bot_pos_proj(b_pos_in)
-            if self.training and self.cfg.hybrid_local_coord and self.cfg.bpos_drop_prob > 0.0:
+            if self.training and (self.cfg.hybrid_local_coord or self.cfg.dual_log_stem) and self.cfg.bpos_drop_prob > 0.0:
                 keep_bp = (torch.rand(B, 1, 1, device=device) >= self.cfg.bpos_drop_prob).to(dtype)
                 b_pos = b_pos * keep_bp
             tokens = tokens + b_pos

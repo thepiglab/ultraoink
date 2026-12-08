@@ -209,4 +209,20 @@ def test_v07_coord_free_jepa_and_honest_metrics():
     oh_e = mh(img, fov_t, vox, torch.ones(B, dtype=torch.long))
     assert torch.isfinite(oh_e["pred_vol_ml"]).all()
 
+    # Verify v0.9 9ch dual-window log-expanded stem (for dark intact-skull adult TCS!)
+    cfg_dl = UltraOinkConfig(
+        base_channels=(8, 16, 32, 32),
+        width_mult=1.0,
+        blocks_per_stage=(1, 1, 1, 1),
+        bottleneck_layers=1,
+        head_dim=16,
+        fast_level0=True,
+        dual_log_stem=True,
+        coord_drop_prob=0.4,
+        bpos_drop_prob=0.35,
+    )
+    mdl = UltraOink3D(cfg_dl).train()
+    odl = mdl(img * 0.08, fov_t, vox, torch.ones(B, dtype=torch.long))
+    assert odl["full_logits"].shape == (B, 5, G, G, G) and torch.isfinite(odl["pred_vol_ml"]).all()
+
     l_jepa.backward()

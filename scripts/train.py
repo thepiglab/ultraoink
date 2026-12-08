@@ -710,6 +710,7 @@ def main() -> None:
     ap.add_argument("--fast-level0", action="store_true", help="Depthwise-separable Level-0 convs (~3x faster CPU-WASM!)")
     ap.add_argument("--coord-free-local", action="store_true", help="v0.7: replace stem (x,y,z) coords with multi-scale local contrast + Brain-JEPA predictor")
     ap.add_argument("--hybrid-local-coord", action="store_true", help="v0.8: 8ch hybrid [img, fov, lc5/11/21, drop(x,y,z)] + stochastic b_pos dropout")
+    ap.add_argument("--dual-log-stem", action="store_true", help="v0.9: 9ch dual-window log-expanded stem [img, log_img, fov, lc(log), drop(x,y,z)] for dark adult TCS")
     ap.add_argument("--coord-drop-prob", type=float, default=0.50, help="v0.8: stem coordinate dropout probability during training")
     ap.add_argument("--bpos-drop-prob", type=float, default=0.35, help="v0.8: bottleneck positional encoding dropout probability during training")
     # Optimization
@@ -851,6 +852,7 @@ def main() -> None:
         fast_level0=args.fast_level0,
         coord_free_local=args.coord_free_local,
         hybrid_local_coord=args.hybrid_local_coord,
+        dual_log_stem=args.dual_log_stem,
         coord_drop_prob=args.coord_drop_prob,
         bpos_drop_prob=args.bpos_drop_prob,
     )

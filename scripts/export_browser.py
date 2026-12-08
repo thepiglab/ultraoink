@@ -149,15 +149,21 @@ class UltraOinkBrowserExport(nn.Module):
         fov_cov = (fov_mask > 0.2).to(img.dtype).mean(dim=(1, 2, 3, 4))
         cond = self.mod_emb(modality_id.clamp(0, 3)) + self.scale_mlp(torch.stack([log_vox, fov_cov], dim=-1))
 
-        if getattr(self.cfg, "hybrid_local_coord", False):
+        if getattr(self.cfg, "dual_log_stem", False):
+            log_img = UltraOink3D._build_log_expanded(img, fov_mask)
+            lc = UltraOink3D._build_local_contrast_features(log_img, fov_mask)
+            coords = self._expand_coords_1d(self.ramp_full, B) * (voxel_mm / 100.0).reshape(B, 1, 1, 1, 1)
+            x = self.stem(torch.cat([img, log_img, fov_mask, lc, coords], dim=1))
+        elif getattr(self.cfg, "hybrid_local_coord", False):
             lc = UltraOink3D._build_local_contrast_features(img, fov_mask)
             coords = self._expand_coords_1d(self.ramp_full, B) * (voxel_mm / 100.0).reshape(B, 1, 1, 1, 1)
-            extra_ch = torch.cat([lc, coords], dim=1)
+            x = self.stem(torch.cat([img, fov_mask, lc, coords], dim=1))
         elif getattr(self.cfg, "coord_free_local", False):
             extra_ch = UltraOink3D._build_local_contrast_features(img, fov_mask)
+            x = self.stem(torch.cat([img, fov_mask, extra_ch], dim=1))
         else:
             extra_ch = self._expand_coords_1d(self.ramp_full, B) * (voxel_mm / 100.0).reshape(B, 1, 1, 1, 1)
-        x = self.stem(torch.cat([img, fov_mask, extra_ch], dim=1))
+            x = self.stem(torch.cat([img, fov_mask, extra_ch], dim=1))
 
         for blk in self.enc0:
             x = blk(x, cond)
