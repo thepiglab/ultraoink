@@ -14,9 +14,6 @@ or hardware assumptions.
 
 ## Available Templates
 
-- `train.sbatch.template` — Multi-modal MRI/CT/US foundation training (`Coord-Free Local-Contrast` +
-  Spatial `Brain-JEPA` with `LeJEPA SIGReg` + Self-Supervised `US-JEPA`).
-- `distill.sbatch.template` — Single-teacher clean→noisy distillation into a fast browser CPU-WASM
-  student (`4M @ 64³` or `96³`) followed by ONNX + FP16 safetensors export.
-- `eval.sbatch.template` — Honest non-empty in-FOV zero-shot evaluation on external paired 3D US,
-  adult transcranial 3D US, neonatal 3D US, and fetal 2D US cohorts.
+- `train.sbatch.template` — Multi-modal MRI/CT/US foundation training (`v0.9b` 9ch Dual-Window Log-Expanded stem + Spatial `Brain-JEPA` with `VCReg`/`SIGReg`/`Multi-Scale SegReg` + Pure-Latent `US-JEPA`).
+- `distill.sbatch.template` — Single-teacher clean→noisy distillation into a fast browser CPU-WASM student (`4.1M @ 64³`/`96³` or `9.6M @ 96³`) followed by ONNX + FP16 safetensors export.
+- `eval.sbatch.template` — Honest non-empty in-FOV zero-shot evaluation on external paired 3D US, adult transcranial 3D US, neonatal 3D US, and fetal 2D US cohorts.

@@ -23,7 +23,7 @@ export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}"
 cd "${REPO_DIR}"
 
 "${PYTHON_BIN}" scripts/train.py \
-  --run-name "${RUN_NAME:-ultraoink_v07_jepa}" \
+  --run-name "${RUN_NAME:-ultraoink_v09b_duallog}" \
   --store-dir "${DATA_DIR}/mri_store_96" \
   --manifest "${DATA_DIR}/mri_store_96/manifest.json" \
   --out-dir "${OUT_DIR}" \
@@ -31,29 +31,36 @@ cd "${REPO_DIR}"
   --width-mult "${WIDTH_MULT:-1.5}" \
   --bottleneck-layers "${BOTTLENECK_LAYERS:-6}" \
   --batch-size "${BATCH_SIZE:-4}" \
+  --grad-accum "${GRAD_ACCUM:-2}" \
   --steps "${STEPS:-10000}" \
   --lr 3e-3 \
   --deep-supervision \
   --fourier-pos \
-  --coord-free-local \
+  --dual-log-stem \
+  --coord-drop-prob 0.40 \
+  --bpos-drop-prob 0.35 \
   --clinical-low-cnr \
   --wide-zoom \
   --w-vis-seg 2.0 \
-  --w-full-seg 0.60 \
-  --jepa-reg "${JEPA_REG:-sigreg}" \
+  --w-full-seg 0.75 \
+  --w-distill 0.70 \
+  --jepa-reg "${JEPA_REG:-vcreg}" \
   --w-segreg-ms "${W_SEGREG_MS:-0.08}" \
-  --p-tcs "${P_TCS:-0.0}" \
-  --v3-boost 1.4 \
+  --p-tcs "${P_TCS:-0.45}" \
+  --v3-boost 1.5 \
   --real-aligned-only \
   --real-heavy-aug \
   --real-distill \
-  --real-train-prob 0.22 \
-  --real-prob-end 0.14 \
+  --real-train-prob 0.10 \
+  --real-prob-end 0.06 \
+  --us-jepa-prob 0.14 \
+  --us-jepa-weight 0.35 \
   --real-us-dir "${DATA_DIR}/remind_qc_96" \
   --real-us-manifest "${DATA_DIR}/remind_qc_96/manifest_remind2reg_96.json" \
-  --ct-store-dir "${DATA_DIR}/ct_store_96" \
-  --ct-manifest "${DATA_DIR}/ct_store_96/manifest_ct_96.json" \
-  --ct-prob 0.20 \
-  --fetal-2d-dir "${DATA_DIR}/fetal_2d" \
-  --fetal-2d-manifest "${DATA_DIR}/fetal_2d/manifest_fetal_2d.json" \
-  --fetal-2d-prob 0.10
+  --ct-store-dir "${DATA_DIR}/ct_store_v3_96" \
+  --ct-manifest "${DATA_DIR}/ct_store_v3_96/manifest_ct_96.json" \
+  --ct-prob 0.35 \
+  --fetal-2d-dir "${DATA_DIR}/fetal_2d_store_96" \
+  --fetal-2d-manifest "${DATA_DIR}/fetal_2d_store_96/manifest_fetal_2d_96.json" \
+  --fetal-2d-prob 0.10 \
+  --fetal-2d-weight 0.65

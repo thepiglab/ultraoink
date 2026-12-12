@@ -25,7 +25,7 @@ export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}"
 cd "${REPO_DIR}"
 
 "${PYTHON_BIN}" scripts/distill_to_wasm.py \
-  --run-name "${RUN_NAME:-ultraoink_wasm_4m}" \
+  --run-name "${RUN_NAME:-ultraoink_wasm_9m}" \
   --teacher-ckpt "${TEACHER_CKPT}" \
   --teacher-grid "${TEACHER_GRID:-96}" \
   --student-grid "${STUDENT_GRID}" \
@@ -34,17 +34,21 @@ cd "${REPO_DIR}"
   --val-store-dir "${DATA_DIR}/mri_store_${STUDENT_GRID}" \
   --val-manifest "${DATA_DIR}/mri_store_${STUDENT_GRID}/manifest.json" \
   --out-dir "${OUT_DIR}" \
-  --width-mult "${WIDTH_MULT:-0.75}" \
+  --width-mult "${WIDTH_MULT:-1.0}" \
+  --bottleneck-layers 4 \
   --fast-level0 \
-  --coord-free-local \
+  --dual-log-stem \
   --clinical-low-cnr \
   --real-aligned-only \
   --w-vis-seg 2.0 \
-  --w-full-seg 0.60 \
+  --w-full-seg 0.75 \
+  --soft-w 0.52 \
+  --v3-boost 1.5 \
   --deep-supervision \
   --fourier-pos \
   --steps "${STEPS:-10000}" \
-  --batch-size "${BATCH_SIZE:-8}" \
+  --batch-size "${BATCH_SIZE:-4}" \
+  --grad-accum "${GRAD_ACCUM:-2}" \
   --lr 3e-3
 
 "${PYTHON_BIN}" scripts/export_browser.py \

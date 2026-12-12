@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UltraOink</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <header>
+    <h1>UltraOink</h1>
+    <p>Measures the brain's ventricles from an ultrasound scan. It runs in this browser tab; scans are not uploaded.</p>
+  </header>
+
+  <nav id="examples" aria-label="Example scans"></nav>
+
+  <section id="viewer">
+    <div id="stage">
+    <div id="views">
+      <figure class="view" data-view="axial"><canvas></canvas><figcaption>Axial</figcaption></figure>
+      <figure class="view" data-view="coronal"><canvas></canvas><figcaption>Coronal</figcaption></figure>
+      <figure class="view" data-view="sagittal"><canvas></canvas><figcaption>Sagittal</figcaption></figure>
+    </div>
+    <ul id="legend">
+      <li id="lg-pred"><span class="lab">Predicted</span>
+        <span><i class="sw" style="background:var(--lvl)"></i>Left lateral</span>
+        <span><i class="sw" style="background:var(--lvr)"></i>Right lateral</span>
+        <span><i class="sw" style="background:var(--v3)"></i>Third</span>
+        <span><i class="sw" style="background:var(--v4)"></i>Fourth</span></li>
+      <li id="lg-ref"><i class="ln"></i><span id="lg-ref-text">Ventricles outlined on the same patient's MRI</span></li>
+      <li id="lg-fov"><i class="ln dash"></i>Edge of the ultrasound view</li>
+    </ul>
+    </div>
+
+    <div id="controls">
+      <span class="ctl seg" id="ctl-pred">
+        <span class="lab" id="pred-label">Prediction from</span>
+        <button type="button" data-pred="us">Ultrasound</button>
+        <button type="button" data-pred="mri">MRI</button>
+      </span>
+      <span class="ctl seg" id="ctl-bg">
+        <span class="lab">Shown over</span>
+        <button type="button" data-bg="us">Ultrasound</button>
+        <button type="button" data-bg="mri">MRI</button>
+      </span>
+      <label class="ctl"><input type="checkbox" id="show-pred" checked> Prediction</label>
+      <label class="ctl" id="ctl-ref"><input type="checkbox" id="show-ref" checked> <span id="ref-label">MRI reference</span></label>
+      <button type="button" id="reset">Reset view</button>
+      <span class="spacer"></span>
+      <label class="ctl">
+        <span class="lab">Model</span>
+        <select id="model">
+          <option value="fast64">Fast · 4.1M · 64³ (~0.3s)</option>
+          <option value="bal96">Balanced · 4.1M · 96³ (~0.9s)</option>
+          <option value="hq96" selected>High-Precision · 9.6M · 96³ (~1.5s)</option>
+        </select>
+      </label>
+      <label class="ctl file">Open a scan…<input type="file" id="file" accept=".nii,.gz,.nrrd"></label>
+    </div>
+
+    <div id="readout">
+      <table id="results" aria-live="polite"></table>
+      <div id="side">
+        <p id="status">Loading…</p>
+        <p id="note">The model ran once on each scan of this patient. The ultrasound column is the result that matters; both are compared with the MRI reference.</p>
+        <p id="hint">Drag in a view to move through the scan. Scroll to step slices.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="how">
+    <h2>How it works</h2>
+    <div class="steps">
+      <article>
+        <canvas id="fig-cone" width="640" height="640"></canvas>
+        <h3>The probe sees a wedge</h3>
+        <p>Ultrasound shows only the part of the brain in front of the probe. The model outlines the ventricles it can see and completes the rest, shown dashed, from what it has learned about their shape.</p>
+      </article>
+
+      <article>
+        <svg id="fig-net" viewBox="0 0 360 232" role="img" aria-label="Network diagram">
+          <g class="skips">
+            <line x1="68" y1="52" x2="292" y2="52"/>
+            <line x1="116" y1="98" x2="244" y2="98"/>
+            <line x1="155" y1="136" x2="205" y2="136"/>
+          </g>
+          <path id="net-path" class="spine" d="M40,52 L96,98 L141,136 L180,170 L219,136 L264,98 L320,52"/>
+          <g class="blocks">
+            <rect x="14" y="26" width="52" height="52"/>
+            <rect x="77" y="79" width="38" height="38"/>
+            <rect x="128" y="123" width="26" height="26"/>
+            <rect class="core" x="171" y="161" width="18" height="18"/>
+            <rect x="206" y="123" width="26" height="26"/>
+            <rect x="245" y="79" width="38" height="38"/>
+            <rect x="294" y="26" width="52" height="52"/>
+          </g>
+          <line class="spine" x1="180" y1="179" x2="180" y2="200"/>
+          <circle class="pulse" r="3.5">
+            <animateMotion dur="4.5s" repeatCount="indefinite" keyPoints="0;1" keyTimes="0;1" calcMode="linear">
+              <mpath href="#net-path"/>
+            </animateMotion>
+          </circle>
+          <g class="labels">
+            <text x="40" y="17" text-anchor="middle">scan</text>
+            <text x="320" y="17" text-anchor="middle">map</text>
+            <text x="40" y="100" text-anchor="middle">64³</text>
+            <text x="96" y="139" text-anchor="middle">32³</text>
+            <text x="141" y="171" text-anchor="middle">16³</text>
+            <text x="198" y="176">8³</text>
+            <text x="180" y="222" text-anchor="middle">volumes, mL</text>
+          </g>
+        </svg>
+        <h3>One network, two answers</h3>
+        <p>A 3D network shrinks the scan to a coarse grid, reasons over the whole head at once, then rebuilds a voxel map of the four ventricles. A second output gives each volume directly, with an uncertainty range.</p>
+      </article>
+
+      <article>
+        <canvas id="fig-sim" width="640" height="640"></canvas>
+        <h3>Trained on MRI, replayed as ultrasound</h3>
+        <p>Labelled ultrasound is scarce, so training starts from MRI, where the ventricles are easy to mark. A physics simulator re-renders each MRI as ultrasound with speckle, shadows and a narrow view. <span class="note">The picture is a sketch of the idea, not simulator output.</span></p>
+      </article>
+
+      <article>
+        <div id="fig-size">
+          <div class="bar-row"><span>Parameters</span>
+            <div class="bars"><i style="--w:100%"></i><b>38.8M</b></div>
+            <div class="bars small"><i style="--w:10.6%"></i><b>4.1M</b></div></div>
+          <div class="bar-row"><span>Download</span>
+            <div class="bars"><i style="--w:100%"></i><b>155 MB</b></div>
+            <div class="bars small"><i style="--w:10.7%"></i><b>16.6 MB</b></div></div>
+          <div class="bar-row"><span>Time per scan, 8-core CPU</span>
+            <div class="bars"><i style="--w:100%"></i><b>3.8 s</b></div>
+            <div class="bars small"><i style="--w:6.1%"></i><b>0.23 s</b></div></div>
+        </div>
+        <h3>Small enough for a browser</h3>
+        <p>A large model taught a small one to give the same answers on a coarser grid. The small one runs here. On 20 patients from a hospital it never saw, its median volume error was 4.5 mL.</p>
+      </article>
+    </div>
+  </section>
+
+  <footer>
+    <p>Research demo. Not a medical device, and not for diagnosis.</p>
+    <p class="sources">Example scans: RESECT, St. Olavs Hospital (CC BY 4.0, <a href="https://doi.org/10.11582/2017.00004">doi</a>) ·
+      ReMIND, Brigham and Women's Hospital (CC BY 4.0, <a href="https://doi.org/10.1038/s41597-024-03295-z">doi</a>) ·
+      3D neonatal ultrasound, Cervera Gontard (CC BY 4.0, <a href="https://doi.org/10.5281/zenodo.19593033">doi</a>) ·
+      Fetal head biometry, Alzubaidi et al. (CC BY 4.0, <a href="https://doi.org/10.5281/zenodo.8265464">doi</a>) ·
+      Fetal spina bifida atlas, Fidon et al. (CC0, <a href="https://doi.org/10.5281/zenodo.5524312">doi</a>).
+      Scans were resampled to a common grid. None were used in training.</p>
+  </footer>
+</main>
+<script type="module" src="app.js"></script>
+<script type="module" src="figures.js"></script>
+</body>
+</html>

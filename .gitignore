@@ -18,12 +18,21 @@ Cargo.lock
 # Local / site-specific cluster ops & private notes (NEVER committed to public git history)
 /local/
 /ops_local/
-/space/
 /.claude/
 experiments.md
 ideas.md
 .env
 .env.*
+
+# Browser demo binary assets (keep space/ web source code tracked, exclude models/examples/vendor)
+/space/models/
+/space/examples/
+/space/thumbs/
+/space/pkg/
+/space/vendor/
+/space/examples_manifest.json
+*.onnx
+*.wasm
 
 # Data, models, checkpoints, logs, and medical images (NEVER committed)
 /data/

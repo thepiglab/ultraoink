@@ -86,6 +86,11 @@ Universal MRI-to-Ultrasound 3D Brain Ventricle Volumetry Foundation Model (`Ultr
         # Convert tensors to contiguous bf16/fp32 safetensors
         sd = {k: v.detach().cpu().contiguous() for k, v in ckpt["state_dict"].items()}
         save_file(sd, str(tdp / "model.safetensors"))
+        clin_path = run_dir / "best_clinical.pt"
+        if args.ckpt_name == "best.pt" and clin_path.is_file():
+            clin_ckpt = torch.load(clin_path, map_location="cpu", weights_only=False)
+            clin_sd = {k: v.detach().cpu().contiguous() for k, v in clin_ckpt["state_dict"].items()}
+            save_file(clin_sd, str(tdp / "model_clinical.safetensors"))
         (tdp / "config.json").write_text(json.dumps(clean_cfg, indent=2), encoding="utf-8")
         (tdp / "metrics.json").write_text(
             json.dumps({"best_score": metrics.get("best_score"), "best_eval": best_ev}, indent=2),
